@@ -6943,7 +6943,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "still"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6955,9 +6955,14 @@ dependencies = [
  "global-hotkey",
  "gpui-kit",
  "image",
+ "raw-window-handle",
+ "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tray-icon",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
  "windows-sys 0.61.2",
 ]
 

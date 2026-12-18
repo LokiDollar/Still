@@ -2,26 +2,34 @@
 
 # Still
 
-Still is a local screen recorder for Windows. Record a display, window or region to MP4, or press a shortcut to save the last 15 or 30 seconds. Recordings stay on your computer. No account or network connection is required to record.
+Still is a local screen recorder for Windows. Record a game, display, window or region to MP4. Set a replay length from 1 to 300 seconds. Recordings stay on your computer. No account or network connection is required to record.
 
 Built with Rust, GPUI Kit, Windows Graphics Capture and FFmpeg. [Install Still](#install-on-windows) · [Shortcuts](#shortcuts) · [Performance](#performance)
 
 ## Install on Windows
 
 1. Download **[Still Setup for Windows x64](https://github.com/LokiDollar/Still/releases/latest/download/Still-Setup-x64.exe)** from the latest release.
-2. Run the installer. It downloads and verifies FFmpeg, installs Still for your Windows account and adds a Start menu shortcut.
-3. Open **Still** from the Start menu or launch it from the installer.
+2. Quit Still from the system tray if it is open. Run the installer, choose whether to create a desktop shortcut or start Still at sign-in, then click **Install**.
+3. Click **Open Still** or select **Still** from the Start menu.
 
-Setup needs an internet connection to download and verify FFmpeg. Recording works offline after installation. The installer is unsigned, so Windows may show a SmartScreen prompt. You can find the SHA-256 checksum on the [release page](https://github.com/LokiDollar/Still/releases/latest).
+Version 0.3.0 bundles FFmpeg. Setup and recording both work offline after you download the installer. Earlier installers download FFmpeg during setup. The installer is unsigned, so Windows may show a SmartScreen prompt. You can find the SHA-256 checksum on the [release page](https://github.com/LokiDollar/Still/releases/latest).
 
 To uninstall, quit Still from the tray and remove it from **Settings → Apps → Installed apps**. Your recordings and preferences stay on your computer.
 
+## Updates
+
+Starting with v0.3.0, installed copies check [GitHub Releases](https://github.com/LokiDollar/Still/releases/latest) in the background at startup. Open **Settings** to see the installed version and **Check for updates** at the bottom. The button starts the same check and installs a newer stable release automatically.
+
+Still downloads the Windows installer for that exact version over HTTPS and checks its SHA-256 hash against the release checksum before running it. Still waits for recording, Instant replay and pending saves to finish before it restarts. If you leave replay on, turn it off when you are ready to update. The installer preserves preferences, recordings, shortcuts and tray mode.
+
+Recording works offline. If a check fails, reconnect and try the button again. Portable and development copies report new releases without changing your installation. If you use an older version without the updater, install v0.3.0 or later once to enable automatic updates.
+
 ## Start recording
 
-1. **Choose a source.** Click the display name to select a monitor, a window or a region. Drag across one monitor to select a region. Press Escape to cancel.
-2. **Choose your audio.** Click System audio or Microphone to toggle the default Windows devices. The microphone starts off.
-3. **Record a session.** Click Record or press **Alt + F9**. Press it again to stop and save. The pause button excludes the paused interval from the recording.
-4. **Save a moment.** Enable Instant replay **before** the event. Check the buffered time next to Still. Press **Alt + F8** for the last 15 seconds or **Alt + F10** for the last 30. To use a different duration, click the time beside Instant replay and then use Save clip.
+1. **Choose a source.** Click the illustrated source panel to select a game, monitor, window or region. Drag across one monitor to select a region. Press Escape to cancel.
+2. **Choose your audio.** Turn on **System audio** for game and app sound. Enable **Microphone** to add your voice. It starts off.
+3. **Record a session.** Click Record or press **Alt + F10**. Press it again to stop and save. The pause button excludes the paused interval from the recording.
+4. **Save a moment.** Enable Instant replay **before** the event. Check the buffered time next to Still. Click the time beside Instant replay to select a preset or enter a duration. Press **Alt + F8** or click **Save clip**. Both use the current duration. You can change it during capture. Longer durations need time to fill.
 5. **Find your files.** Click the folder icon to open the Still folder inside your Windows Videos directory.
 
 **Closing the window leaves capture running in the system tray.** Left-click the tray icon to reopen Still. Pausing a recording leaves replay active if you enabled it. To stop all capture, stop the recording and disable replay, or right-click the tray icon and choose Quit Still.
@@ -30,16 +38,35 @@ To uninstall, quit Still from the tray and remove it from **Settings → Apps �
 
 | Global shortcut | Action |
 | --- | --- |
-| Alt + F8 | Save the last 15 seconds |
-| Alt + F9 | Start recording or stop and save |
-| Alt + F10 | Save the last 30 seconds |
-| Alt + F11 | Pause or resume the recording |
+| Alt + F8 | Save a clip with the current replay length |
+| Alt + F10 | Start a recording or stop and save |
+| Unassigned | Pause or resume |
+| Unassigned | Enable or disable replay |
 
-Another app may already use a shortcut. If registration fails, use the buttons in Still or free the shortcut and restart Still.
+Open **Settings → Keyboard shortcuts**. Select an action and press a key combination. Use Backspace to clear it or Escape to cancel. If Windows or another action uses that shortcut, choose a different combination. **Restore defaults** resets all four actions. Changes apply immediately, including during capture.
+
+### Game capture
+
+Select **Capture source → Game** and choose the game by its window title. To capture a fullscreen game, switch back to the game and press the record shortcut.
+
+Still uses DXGI Desktop Duplication for eligible foreground games at full resolution on the primary display. This mode includes overlays and stops if the game loses fullscreen focus. For downscaled video, windowed games and other displays, Still uses Windows Graphics Capture. If the first backend fails at startup, Still tries the other backend when the game meets its requirements. Protected content and some exclusive fullscreen games can block capture. Try borderless mode. Still does not inject code into games.
+
+### Audio mixer
+
+1. Enable **System audio** on the home screen. Enable **Microphone** if you want voice input.
+2. Open **Settings → Audio mixer**. Use **System audio** for one combined level. Turn on **Adjust each app** for individual controls on Windows build 20348 or later.
+3. Play audio in each app. Adjust its slider or select **Mute**. The original level is 100%. For a quiet game, try 200%. Still supports up to 400% and limits the mix to prevent clipping. Changes apply during capture and leave Windows volume unchanged.
+4. Enable **Save separate tracks** before capture. Most players play the first track, the mix. Use a video editor to select individual tracks.
+
+On Windows build 20348 or later, system capture includes sound from other playback devices such as a gaming headset. Older systems and the fallback use the default playback device. If a game does not appear in the mixer, turn off **Adjust each app** before capture to include all playback. This also includes apps muted in the per-app mixer.
+
+With per-app audio off, separate tracks can contain the system sound and microphone. With it on, Still groups sessions from the same application and captures their process trees. Start audio before capture to reserve a named track. Still can assign up to three additional tracks to apps that start later. Extra apps share **Other apps**. The maximum is 29 app tracks, or 28 with a microphone. Process loopback can omit protected audio and system sounds without an accessible app session.
 
 ### Quality and manual settings
 
-Stop recording and disable replay before changing capture settings. Choose a quality preset in Settings or click a value under the source. Choose **Manual**, enter a whole number and press Enter to save or Escape to cancel.
+Still uses a fixed landscape window for recording and a portrait window for Settings. The windows adjust to the available screen space.
+
+Stop recording and disable replay before you change video settings or audio sources. Select a resolution, frame rate or bitrate below the illustrated source panel. Click a preset to apply it, or enter a whole number and press Enter to save. Press Escape to cancel. To change all three values together, use **Settings → Quality**. Find the encoder and codec under **Settings → Video → Advanced**.
 
 | Setting | Accepted values |
 | --- | --- |
@@ -61,6 +88,22 @@ These decimal MB estimates exclude audio and container overhead. Actual bitrate 
 
 ## Performance
 
+### Fullscreen game capture with audio
+
+A release build captured a moving, fullscreen FFplay pattern and a quiet test tone in the tray. The test used 1080p60, DXGI Desktop Duplication, an RTX 4060, H.264 NVENC, a 100 Mbps target, separate app tracks and a muted microphone. The replay length started at 10 seconds and changed to 6 seconds during recording.
+
+| Activity | Elapsed time | Average CPU | Mean working set | Peak sampled working set |
+| --- | ---: | ---: | ---: | ---: |
+| Replay filling | 3.87–13.48 s | 0.33% | 189 MiB | 224 MiB |
+| Recording with a full replay buffer | 15.40–22.13 s | 0.32% | 232 MiB | 237 MiB |
+| Combined capture interval | 3.87–29.81 s | 0.32% | 210 MiB | 237 MiB |
+
+[Samples](docs/1080p60-game.csv) cover Still and its capture process. CPU is their change in processor time divided by wall time and 16 logical processors. The combined interval includes the two shorter intervals. These figures exclude FFplay, GPU memory and short-lived file finalization processes.
+
+The two clips contained 600 and 360 frames. The recording contained 930 frames. FFmpeg detected no freezes of 100 ms or longer using `scale=256:144,freezedetect=n=-48dB:d=0.1`. The mix and app track had the same mean level. A synthetic scene does not establish performance under a game's GPU load.
+
+### Earlier desktop benchmark
+
 **Still and FFmpeg together averaged 0.21% of total CPU capacity and 183 MiB of working set during one minute of 720p60 capture.** Replay ran for the full minute. Manual recording ran during the last part of the same test. The main trade-off is memory use while replay is enabled.
 
 | Measured state | Sample window | Average CPU | Mean working set | Peak sampled working set |
@@ -76,15 +119,15 @@ The rows overlap. Windows reported very little CPU time during the short simulta
 ### What keeps CPU and storage use low
 
 - **One encoder serves both modes.** Replay and manual recording consume the same compressed stream. Turning on recording while replay runs does not start a second video encoder. See the [capture session](src/engine.rs).
-- **The GPU can handle the video pipeline.** The tested NVENC path passes Windows Graphics Capture frames to the hardware encoder without an explicit download to system memory. Automatic mode probes NVENC, AMD AMF and Intel Quick Sync. The Intel and software paths include a frame download. Software encoding can increase CPU use substantially.
+- **The GPU can handle the video pipeline.** The native NVENC paths pass D3D frames to the hardware encoder without an explicit download to system memory. Low-latency encoding disables lookahead and B-frames. Automatic mode probes NVENC, AMD AMF and Intel Quick Sync. The Intel and software paths include a frame download. Software encoding can increase CPU use substantially.
 - **Replay keeps compressed video in RAM.** The [rolling buffer](src/buffer.rs) retains complete MP4 fragments and evicts old ones. Replay alone does not continuously write a video file. At 10 Mbps, 30 seconds of video needs about 36 MiB before audio and overhead.
 - **Saving avoids another encode.** The recorder shares references to buffered fragments, adjusts their timestamps and uses FFmpeg stream copy to finalize the MP4. This avoids another lossy compression pass.
 
-The **128 MiB limit applies only to the rolling buffer**. It excludes the interface, FFmpeg, GPU memory and fragments still in use by saves. Still targets at least 30 seconds of history for the fixed shortcuts, even if Save clip is set to 15 seconds. At high bitrates the memory cap can shorten clips. At 50 Mbps the cap holds roughly 21 seconds of video. Clip boundaries follow keyframes and can differ slightly from the requested duration.
+The **128 MiB limit applies only to the rolling buffer**. It excludes the interface, FFmpeg, GPU memory and fragments still in use by saves. Still retains the selected duration plus the fragment that crosses the start time. At 10 Mbps, a 5-second replay needs about 6 MiB of video. At high bitrates the memory cap can shorten clips. At 50 Mbps the cap holds roughly 21 seconds of video. Clip boundaries follow keyframes and can differ slightly from the requested duration.
 
 ### How to interpret the measurements
 
-One local run used Windows 11 build 26100, a Ryzen 7 7700X with 16 logical processors, an RTX 4060 and FFmpeg 9.1. A release-mode harness automated the recorder controls and redirected output to a test folder. It captured a moving FFplay test window at 1280 × 720, 60 fps, H.264 NVENC and 10 Mbps with audio off. The recorder window stayed open. The resulting 15.5-second recording decoded to 930 distinct frames.
+The original benchmark predates per-app audio and game capture. One local run used Windows 11 build 26100, a Ryzen 7 7700X with 16 logical processors, an RTX 4060 and FFmpeg 9.1. A release-mode harness automated the recorder controls and redirected output to a test folder. It captured a moving FFplay test window at 1280 × 720, 60 fps, H.264 NVENC and 10 Mbps with audio off. The recorder window stayed open. The resulting 15.5-second recording decoded to 930 distinct frames.
 
 [Raw one-second samples](docs/720p60.csv) include the recorder and its FFmpeg child. They exclude FFplay. Average CPU is the change in their combined CPU seconds divided by elapsed seconds and 16 logical processors, multiplied by 100. Working set is the sum of both processes at each sample and can count shared pages twice. Startup, finalization, GPU load, VRAM, gaming frame rates and live audio were outside the active measurement. Results on other hardware, resolutions and workloads will vary.
 
@@ -114,7 +157,7 @@ Copy-Item "$ffmpeg\bin\ffmpeg.exe" target\release
 
 ### Installer build
 
-Tagged GitHub releases build `Still-Setup-x64.exe` and `SHA256SUMS.txt` automatically. To build the installer locally, use stable Rust, Inno Setup 7, and cargo-about 0.9, then run `./Build-Installer.ps1 -Compiler "C:\path\to\ISCC.exe"`. The installer downloads the pinned, checksum-verified FFmpeg release during setup.
+To publish an update, bump the version in `Cargo.toml`, refresh `Cargo.lock` and push a matching stable tag such as `v0.3.0`. A push to `main` alone does not distribute an update. The tag workflow checks the version and builds `Still-Setup-x64.exe` and `SHA256SUMS.txt` automatically. To build locally, install the x86 and x64 MSVC build tools and cargo-about 0.9.3. Run `./Build-Installer.ps1` in PowerShell. The script verifies the SHA-256 hashes of NSIS 3.11 and FFmpeg 9.1, builds the installer interface and bundles FFmpeg. To use cached tools, pass `-Compiler` with the path to `makensis.exe` in the full NSIS distribution and `-FFmpegArchive` with the path to the Gyan essentials ZIP.
 
 For a portable developer build, `./Package.ps1 -FFmpegDirectory $ffmpeg` creates `dist/Still-Windows-x64.zip`. The `Install.ps1` script can add a Start menu shortcut for that folder.
 
@@ -127,7 +170,8 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 # Hardware tests require FFmpeg, FFplay and a compatible NVIDIA GPU.
-cargo test --locked -- --include-ignored
+# The release test downloads and verifies the public installer without running it.
+cargo test --locked -- --include-ignored --test-threads=1
 ```
 
 Run `cargo run -- --break-ui` for the debug-only UI lab. It simulates empty, single, duplicate and large source lists without recording or saving preferences. Add `--zoom`, `--light` or `--worst` to change the initial view.

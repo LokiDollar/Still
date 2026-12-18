@@ -1,6 +1,7 @@
 use crate::{
     audio,
     buffer::{self, Ring},
+    game, shortcuts,
     source::Source,
 };
 use anyhow::{Context, Result, ensure};
@@ -30,6 +31,8 @@ pub struct Config {
     pub light: bool,
     pub notifications: bool,
     pub monitor: String,
+    pub shortcuts: shortcuts::Bindings,
+    pub mixer: audio::Settings,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -46,6 +49,8 @@ impl Default for Config {
             light: false,
             notifications: true,
             monitor: String::new(),
+            shortcuts: Default::default(),
+            mixer: Default::default(),
         }
     }
 }
@@ -159,45 +164,54 @@ fn encoder(c: &Config) -> Result<String> {
     }
     anyhow::bail!("No hardware encoder. Select Software in Settings.")
 }
-fn capture(c: &Config, s: &Source, synthetic: bool) -> Result<Child> {
+fn capture(
+    c: &Config,
+    s: &Source,
+    synthetic: bool,
+    backend: game::Backend,
+    plan: &audio::Plan,
+) -> Result<(Child, bool)> {
     let enc = encoder(c)?;
     let (w, h) = c.dimensions(s);
     let mut cmd = ff();
-    let audio = c.system || c.mic;
-    if audio {
-        cmd.args([
-            "-probesize",
-            "128",
-            "-f",
-            "f32le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-i",
-            "pipe:0",
-        ])
-        .stdin(Stdio::piped());
-    }
+    // FFmpeg otherwise creates a CPU-sized filter pool for each stereo output.
+    cmd.args(["-filter_threads", "1", "-filter_complex_threads", "1"]);
+    plan.input(&mut cmd);
     let fps = c.fps.to_string();
     let mut graph = if synthetic {
         format!("testsrc2=size={w}x{h}:rate={fps}")
+    } else if game::is_game(s) {
+        game::graph(s, w, h, c.fps, c.cursor, &enc, backend)?
     } else {
         format!(
             "gfxcapture={}:capture_cursor={}:width={w}:height={h}:max_framerate={fps}:output_fmt=bgra",
             s.filter, c.cursor as u8
         )
     };
-    if !synthetic && (c.encoder == 4 || enc.ends_with("qsv")) {
+    if !synthetic && !game::is_game(s) && (c.encoder == 4 || enc.ends_with("qsv")) {
         graph.push_str(",hwdownload,format=bgra,format=yuv420p");
     }
     graph.push_str("[video]");
     cmd.args(["-filter_complex", &graph, "-map", "[video]"]);
-    if audio {
-        cmd.args(["-map", "0:a", "-c:a", "aac", "-b:a", "160k"]);
-    }
+    plan.output(&mut cmd);
     if synthetic {
         cmd.args(["-t", "34"]);
+    }
+    if enc.ends_with("_nvenc") {
+        // A live capture should release its D3D surfaces as soon as they are
+        // encoded. Avoid the quality preset's render-ahead and output delay.
+        cmd.args([
+            "-preset",
+            "p3",
+            "-tune",
+            "ll",
+            "-rc-lookahead",
+            "0",
+            "-zerolatency",
+            "1",
+            "-delay",
+            "0",
+        ]);
     }
     if c.encoder == 4 {
         cmd.args(["-preset", if c.codec == 2 { "10" } else { "ultrafast" }]);
@@ -229,6 +243,7 @@ fn capture(c: &Config, s: &Source, synthetic: bool) -> Result<Child> {
         .stderr(Stdio::piped())
         .spawn()
         .context("Cannot launch FFmpeg")
+        .map(|child| (child, graph.starts_with("ddagrab=")))
 }
 
 pub enum Action {
@@ -237,7 +252,10 @@ pub enum Action {
     Record,
     Pause,
     Discard,
-    Clip(u32),
+    Clip,
+    Duration(u32),
+    Mixer(audio::Settings),
+    Install(crate::update::Installer, bool),
     Quit,
 }
 #[derive(Clone, Default, PartialEq)]
@@ -250,6 +268,7 @@ pub struct State {
     pub buffered: u32,
 }
 pub enum Event {
+    Update(crate::update::Phase),
     Status(State),
     Note(String),
     Error(String),
@@ -260,16 +279,21 @@ pub enum Event {
     Region(Option<Source>),
 }
 pub type Notify = async_channel::Sender<Event>;
-type Data = Arc<[u8]>;
+type Data = Arc<Vec<u8>>;
 struct Process {
     child: Child,
     _job: Option<std::os::windows::io::OwnedHandle>,
-    _audio: Option<audio::Audio>,
+    audio: Option<audio::Audio>,
+    readers: Vec<thread::JoinHandle<()>>,
 }
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        self.audio.take();
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
     }
 }
 struct Recording {
@@ -290,17 +314,39 @@ fn new_file(kind: &str) -> Result<(File, PathBuf)> {
     ));
     Ok((File::create_new(&path)?, path))
 }
-fn finalize(path: &Path) -> Result<String> {
+fn finalize(path: &Path, tracks: &[String]) -> Result<String> {
     let out = path.with_extension("mp4");
     let tmp = path.with_extension(format!(
         "{}.working",
         chrono::Local::now().timestamp_millis()
     ));
-    let result = ff()
+    let mut command = ff();
+    command
         .args(["-n", "-protocol_whitelist", "file", "-f", "mov"])
         .arg("-i")
-        .arg(path)
-        .args(["-map", "0", "-c", "copy", "-f", "mp4"])
+        .arg(path);
+    if tracks.is_empty() {
+        command.args(["-map", "0"]);
+    } else {
+        command.args(["-map", "0:v:0"]);
+        for (out, (input, name)) in tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !n.is_empty())
+            .enumerate()
+        {
+            command.args([
+                "-map",
+                &format!("0:a:{input}"),
+                &format!("-disposition:a:{out}"),
+                if out == 0 { "default" } else { "0" },
+                &format!("-metadata:s:a:{out}"),
+                &format!("handler_name={name}"),
+            ]);
+        }
+    }
+    let result = command
+        .args(["-c", "copy", "-f", "mp4"])
         .arg(&tmp)
         .output()?;
     ensure!(result.status.success(), "Recovery file kept in Videos");
@@ -319,8 +365,13 @@ fn notify(tx: &Notify, res: Result<String>) {
     });
 }
 struct Session {
-    _process: Process,
+    // Disconnect the bounded pipe before Process joins its reader threads.
     rx: mpsc::Receiver<Result<Data>>,
+    process: Process,
+    game_display: Option<Source>,
+    retry: Option<(Config, Source)>,
+    last_fragment: std::time::Instant,
+    game: bool,
     init: Option<Data>,
     ring: Ring,
     seconds: u32,
@@ -328,53 +379,63 @@ struct Session {
     state: State,
 }
 impl Session {
-    fn start(c: Config, s: Source, replay: bool) -> Result<Self> {
+    fn start(
+        c: Config,
+        s: Source,
+        replay: bool,
+        backend: game::Backend,
+        events: &Notify,
+    ) -> Result<Self> {
+        let plan = audio::Plan::new(c.system, c.mic, &c.mixer)?;
+        let (child, display) = capture(&c, &s, false, backend, &plan)?;
         let mut process = Process {
-            child: capture(&c, &s, false)?,
-            _audio: None,
+            child,
+            audio: None,
+            readers: Vec::new(),
             _job: None,
         };
         process._job = Some(crate::lifetime::link_lifetime(&process.child)?);
         let child = &mut process.child;
         if let Some(stdin) = child.stdin.take() {
-            process._audio = Some(audio::start(c.system, c.mic, stdin)?);
+            process.audio = Some(audio::start(plan, stdin, events.clone())?);
         }
         let out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::sync_channel(4);
-        let diagnostic = thread::spawn(move || {
+        let (diagnostics, messages) = mpsc::channel();
+        process.readers.push(thread::spawn(move || {
             let mut msg = String::new();
             let _ = err.by_ref().take(8192).read_to_string(&mut msg);
             let _ = std::io::copy(&mut err, &mut std::io::sink());
-            msg
-        });
-        thread::spawn(move || {
-            let r = buffer::read_stream(out, |v| {
-                tx.send(Ok(v.into()))
+            let _ = diagnostics.send(msg);
+        }));
+        process.readers.push(thread::spawn(move || {
+            let result = buffer::read_stream(out, |v| {
+                tx.send(Ok(Arc::new(v)))
                     .map_err(|_| anyhow::anyhow!("Stopped"))
             });
-            if r.is_err() && !diagnostic.is_finished() {
-                let _ = tx.send(Err(anyhow::anyhow!(
-                    "Capture interrupted. Check source and encoder."
-                )));
-                return;
-            }
-            let msg = diagnostic.join().unwrap_or_default();
-            if !msg.trim().is_empty() {
+            let msg = messages
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .unwrap_or_default();
+            let error = if msg.trim().is_empty() {
+                result
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("Source closed"))
+            } else {
                 eprintln!("{msg}");
-                let _ = tx.send(Err(anyhow::anyhow!(
-                    "Capture failed. Check source, codec and encoder."
-                )));
-                return;
-            }
-            let _ = tx.send(Err(r
-                .err()
-                .unwrap_or_else(|| anyhow::anyhow!("Source closed"))));
-        });
-        let seconds = c.seconds.max(30);
+                anyhow::anyhow!("Capture failed. Check the source, codec and encoder.")
+            };
+            let _ = tx.send(Err(error));
+        }));
+        let seconds = c.seconds;
+        let game = game::is_game(&s);
         let mut ses = Self {
-            _process: process,
+            process,
             rx,
+            game_display: display.then(|| s.clone()),
+            retry: (game && backend == game::Backend::Auto).then_some((c, s)),
+            last_fragment: std::time::Instant::now(),
+            game,
             init: None,
             ring: Ring::new(seconds),
             seconds,
@@ -389,6 +450,13 @@ impl Session {
             ses.begin()?;
         }
         Ok(ses)
+    }
+    fn tracks(&self) -> Vec<String> {
+        self.process
+            .audio
+            .as_ref()
+            .map(audio::Audio::tracks)
+            .unwrap_or_default()
     }
     fn begin(&mut self) -> Result<()> {
         let (mut file, path) = new_file("Recording")?;
@@ -420,7 +488,17 @@ impl Session {
         }
         Ok(Some(path))
     }
+    fn check_display(&self) -> Result<()> {
+        if let Some(target) = &self.game_display {
+            ensure!(
+                game::still_foreground(target),
+                "Game lost fullscreen focus. Capture stopped."
+            );
+        }
+        Ok(())
+    }
     fn chunk(&mut self, v: Data) -> Result<()> {
+        self.check_display()?;
         if self.init.is_none() {
             if let Some(rec) = &mut self.rec {
                 rec.file.write_all(&v)?;
@@ -428,6 +506,8 @@ impl Session {
             self.init = Some(v);
             return Ok(());
         }
+        self.last_fragment = std::time::Instant::now();
+        self.retry = None;
         if let Some(rec) = &mut self.rec
             && !self.state.paused
         {
@@ -474,7 +554,7 @@ fn recover(tx: &Notify) {
         {
             notify(
                 tx,
-                finalize(&path).map(|_| "Recovered an interrupted video".into()),
+                finalize(&path, &[]).map(|_| "Recovered an interrupted video".into()),
             );
         }
     }
@@ -495,26 +575,55 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                 _ => None,
             }
         };
+        if let Some(Action::Install(installer, tray)) = cmd {
+            use crate::update::Phase;
+            // A hotkey can start capture between the UI check and this command.
+            // The worker owns the session and is the final authority on idleness.
+            if let Some(current) = &session {
+                let _ = tx.try_send(Event::Status(current.state.clone()));
+                let _ = tx.try_send(Event::Update(Phase::Ready(installer)));
+                continue;
+            }
+            for job in jobs.drain(..) {
+                let _ = job.join();
+            }
+            if installer.start(tray).is_ok() {
+                let _ = tx.try_send(Event::Exit);
+                break;
+            }
+            let _ = tx.try_send(Event::Update(Phase::Failed(
+                "Couldn’t verify or start setup. Try again.",
+            )));
+            continue;
+        }
         let quit = matches!(cmd, Some(Action::Quit));
         let mut fatal = false;
         let mut timed_out = false;
         let result = (|| -> Result<()> {
             if let Some(Action::Start(c, s, replay)) = cmd {
                 if session.is_none() {
-                    session = Some(Session::start(c, s, replay)?);
+                    ensure!(replay || jobs.len() < 3, "Please wait for previous saves");
+                    session = Some(Session::start(c, s, replay, game::Backend::Auto, &tx)?);
                 }
                 return Ok(());
             }
             let Some(s) = &mut session else { return Ok(()) };
+            if let Some(target) = &s.game_display
+                && !game::focused(target)
+            {
+                s.retry = None;
+                fatal = true;
+                anyhow::bail!("Game lost fullscreen focus. Capture stopped.");
+            }
             // Include the fragment in flight when a save or stop key is pressed.
-            if (matches!(cmd, Some(Action::Clip(_)))
+            if (matches!(cmd, Some(Action::Clip))
                 || (s.state.recording
                     && !s.state.paused
                     && matches!(cmd, Some(Action::Record | Action::Pause | Action::Quit))))
-                && let Ok(Ok(fragment)) = s.rx.recv_timeout(std::time::Duration::from_millis(650))
+                && let Ok(fragment) = s.rx.recv_timeout(std::time::Duration::from_millis(650))
             {
                 fatal = true;
-                s.chunk(fragment)?;
+                s.chunk(fragment?)?;
                 fatal = false;
             }
             match cmd {
@@ -523,11 +632,28 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                     s.ring = Ring::new(s.seconds);
                     s.state.buffered = 0;
                 }
-                Some(Action::Clip(n)) => {
+                Some(Action::Duration(seconds)) => {
+                    s.seconds = seconds;
+                    s.ring.resize(seconds);
+                    s.state.buffered = s.ring.duration().round() as u32;
+                    if let Some((c, _)) = &mut s.retry {
+                        c.seconds = seconds;
+                    }
+                }
+                Some(Action::Mixer(settings)) => {
+                    if let Some((c, _)) = &mut s.retry {
+                        c.mixer = settings.clone();
+                    }
+                    if let Some(audio) = &s.process.audio {
+                        audio.update(settings);
+                    }
+                }
+                Some(Action::Clip) => {
                     ensure!(jobs.len() < 3, "Please wait for previous saves");
-                    let pieces = s.ring.snapshot(n);
+                    let pieces = s.ring.snapshot(s.seconds);
                     ensure!(!pieces.is_empty(), "Replay is warming up");
                     let header = s.init.clone().unwrap();
+                    let tracks = s.tracks();
                     let tx = tx.clone();
                     jobs.push(thread::spawn(move || {
                         notify(
@@ -540,7 +666,7 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                                     clock.write(&mut file, &p)?;
                                 }
                                 drop(file);
-                                finalize(&path)
+                                finalize(&path, &tracks)
                             })(),
                         )
                     }));
@@ -550,11 +676,15 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                         s.state.paused = !s.state.paused;
                     }
                 }
-                Some(Action::Record) if !s.state.recording => s.begin()?,
+                Some(Action::Record) if !s.state.recording => {
+                    ensure!(jobs.len() < 3, "Please wait for previous saves");
+                    s.begin()?;
+                }
                 Some(Action::Record | Action::Discard | Action::Quit) => {
                     if let Some(path) = s.finish(matches!(cmd, Some(Action::Discard)))? {
                         let tx = tx.clone();
-                        jobs.push(thread::spawn(move || notify(&tx, finalize(&path))));
+                        let tracks = s.tracks();
+                        jobs.push(thread::spawn(move || notify(&tx, finalize(&path, &tracks))));
                     }
                 }
                 None => match s.rx.recv_timeout(std::time::Duration::from_millis(50)) {
@@ -564,6 +694,12 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                         fatal = false;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if s.game && s.last_fragment.elapsed() > std::time::Duration::from_secs(6) {
+                            fatal = true;
+                            anyhow::bail!(
+                                "No game frames arrived. Restore the game or select another source."
+                            );
+                        }
                         timed_out = true;
                         return Ok(());
                     }
@@ -579,12 +715,47 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
         if timed_out {
             continue;
         }
+        if fatal
+            && !quit
+            && let Some((c, source)) = session.as_mut().and_then(|s| s.retry.take())
+        {
+            let mut previous = session.take().unwrap();
+            let state = previous.state.clone();
+            let backend = if previous.game_display.is_some() {
+                game::Backend::Window
+            } else {
+                game::Backend::Display
+            };
+            let _ = previous.finish(true);
+            drop(previous);
+            let retry =
+                Session::start(c, source, state.replay, backend, &tx).and_then(|mut next| {
+                    if state.recording && state.replay {
+                        next.begin()?;
+                    }
+                    next.state.paused = state.paused;
+                    Ok(next)
+                });
+            match retry {
+                Ok(next) => {
+                    session = Some(next);
+                    let _ = tx.try_send(Event::Note("Switched game capture backend".into()));
+                    continue;
+                }
+                Err(e) => {
+                    let _ = tx.try_send(Event::Error(format!("Game capture failed. {e}")));
+                    let _ = tx.try_send(Event::Status(State::default()));
+                    continue;
+                }
+            }
+        }
         if fatal {
             if let Some(s) = &mut session
                 && let Ok(Some(p)) = s.finish(false)
             {
                 let tx = tx.clone();
-                jobs.push(thread::spawn(move || notify(&tx, finalize(&p))));
+                let tracks = s.tracks();
+                jobs.push(thread::spawn(move || notify(&tx, finalize(&p, &tracks))));
             }
             session = None;
         }
@@ -665,7 +836,8 @@ mod tests {
             label: String::new(),
             filter: String::new(),
         };
-        let mut child = capture(&c, &s, true)?;
+        let plan = audio::Plan::new(c.system, c.mic, &c.mixer)?;
+        let (mut child, _) = capture(&c, &s, true, game::Backend::Auto, &plan)?;
         let mut input = child.stdin.take().unwrap();
         let feeder = thread::spawn(move || {
             let _ = input.write_all(&vec![0; 48000 * 8 * 35]);
@@ -723,7 +895,7 @@ mod tests {
                 name,
                 timeline.seconds()
             );
-            finalize(&path)?;
+            finalize(&path, &[])?;
             let mp4 = path.with_extension("mp4");
             let decoded = ff()
                 .arg("-xerror")
@@ -774,7 +946,13 @@ fn windows_capture_moving_fixture() -> Result<()> {
             mic: false,
             ..Default::default()
         };
-        let mut session = Session::start(config, s, true)?;
+        let mut session = Session::start(
+            config,
+            s,
+            true,
+            game::Backend::Auto,
+            &async_channel::unbounded().0,
+        )?;
         for _ in 0..5 {
             let blob = session
                 .rx
@@ -782,6 +960,39 @@ fn windows_capture_moving_fixture() -> Result<()> {
             session.chunk(blob)?;
         }
         ensure!(session.ring.duration() >= 1.5, "Not enough frames");
+        // A constant frame count alone can hide a stalled capture. Decode a
+        // replay of the moving test pattern and look for repeated images.
+        let mut replay = session.init.as_ref().unwrap().as_ref().clone();
+        let mut clock = buffer::Timeline::default();
+        for fragment in session.ring.snapshot(2) {
+            clock.write(&mut replay, &fragment)?;
+        }
+        drop(session);
+        let mut decoder = ff()
+            .args([
+                "-loglevel",
+                "info",
+                "-xerror",
+                "-i",
+                "pipe:0",
+                "-vf",
+                "scale=256:144,freezedetect=n=-48dB:d=0.2",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = decoder.stdin.take().unwrap();
+        let writer = thread::spawn(move || input.write_all(&replay));
+        let decoded = decoder.wait_with_output()?;
+        writer.join().unwrap()?;
+        let log = String::from_utf8_lossy(&decoded.stderr);
+        ensure!(
+            decoded.status.success() && !log.contains("freeze_start"),
+            "{log}"
+        );
         Ok(())
     })();
     let _ = player.kill();

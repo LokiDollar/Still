@@ -26,10 +26,10 @@ unsafe extern "system" {
     fn SetThreadDpiAwarenessContext(context: isize) -> isize;
 }
 
-struct PhysicalPixels(isize);
+pub(crate) struct PhysicalPixels(isize);
 
 impl PhysicalPixels {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         Self(unsafe { SetThreadDpiAwarenessContext(-4) }) // PER_MONITOR_AWARE_V2
     }
 }
@@ -75,6 +75,12 @@ fn monitors() -> Vec<Monitor> {
     list
 }
 
+pub(crate) struct Window {
+    pub hwnd: HWND,
+    pub pid: u32,
+    pub source: Source,
+}
+
 unsafe extern "system" fn collect_window(hwnd: HWND, data: LPARAM) -> i32 {
     unsafe {
         let mut pid = 0;
@@ -95,16 +101,28 @@ unsafe extern "system" fn collect_window(hwnd: HWND, data: LPARAM) -> i32 {
         if len > 0 {
             let title = String::from_utf16_lossy(&title[..len as usize]);
             if !title.trim().is_empty() {
-                (&mut *(data as *mut Vec<Source>)).push(Source {
-                    label: title.trim().to_owned(),
-                    width: rect.right as u32,
-                    height: rect.bottom as u32,
-                    filter: format!("hwnd={}", hwnd as usize),
+                (&mut *(data as *mut Vec<Window>)).push(Window {
+                    hwnd,
+                    pid,
+                    source: Source {
+                        label: title.trim().to_owned(),
+                        width: rect.right as u32,
+                        height: rect.bottom as u32,
+                        filter: format!("hwnd={}", hwnd as usize),
+                    },
                 });
             }
         }
         1
     }
+}
+
+pub(crate) fn windows() -> Vec<Window> {
+    let mut list = Vec::new();
+    unsafe {
+        EnumWindows(Some(collect_window), &raw mut list as LPARAM);
+    }
+    list
 }
 
 pub fn missing() -> Source {
@@ -129,9 +147,7 @@ pub fn sources() -> Vec<Source> {
             filter: format!("hmonitor={}", monitor.handle as usize),
         });
     }
-    unsafe {
-        EnumWindows(Some(collect_window), &raw mut list as LPARAM);
-    }
+    list.extend(windows().into_iter().map(|window| window.source));
     list
 }
 

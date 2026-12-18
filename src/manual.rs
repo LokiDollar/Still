@@ -50,13 +50,140 @@ impl NumericSetting {
 }
 
 impl Still {
+    fn numeric_value(&self, name: &str) -> u32 {
+        match name {
+            "Resolution" => self.c.height,
+            "Frame rate" => self.c.fps,
+            "Bitrate" => self.c.mbps,
+            "Replay length" => self.c.seconds,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(super) fn overlay(&self) -> bool {
+        self.page == Page::Sources || self.from_home && matches!(self.page, Page::Manual(_))
+    }
+
+    pub(super) fn dismiss_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor = None;
+        self.page = Page::Home;
+        self.root_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn popup(&self, cx: &mut Context<Self>) -> Div {
+        let (title, body) = match self.page {
+            Page::Sources => ("Capture source", self.source_types(cx)),
+            Page::Manual(name) => {
+                let values: &[u32] = match name {
+                    "Resolution" => &[0, 720, 1080, 1440, 2160],
+                    "Frame rate" => &[24, 30, 60, 90, 120],
+                    "Bitrate" => &[10, 20, 25, 35, 50, 100],
+                    "Replay length" => &[5, 10, 15, 30, 60, 120],
+                    _ => unreachable!(),
+                };
+                let locked = (self.pending || self.state.active) && name != "Replay length";
+                let current = self.numeric_value(name);
+                let mut choices = div().flex().flex_wrap().gap_1p5();
+                for &value in values {
+                    let label = if value == 0 {
+                        "Native".into()
+                    } else {
+                        value.to_string()
+                    };
+                    choices = choices.child(
+                        Button::new(("preset", value as usize))
+                            .small()
+                            .when(value == current, |b| b.primary())
+                            .label(label)
+                            .disabled(locked)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let mut next = this.c.clone();
+                                *(setting(name).field)(&mut next) = value;
+                                if this.apply_settings(next) {
+                                    this.dismiss_popup(window, cx);
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                (
+                    name,
+                    stack().gap_3().child(choices).child(self.manual(name, cx)),
+                )
+            }
+            _ => unreachable!(),
+        };
+        let t = cx.theme();
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_3()
+            .occlude()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x070811aa))
+                    .id("scrim")
+                    .on_click(cx.listener(|this, _, window, cx| this.dismiss_popup(window, cx))),
+            )
+            .child(
+                stack()
+                    .relative()
+                    .w(px(380.))
+                    .max_w_full()
+                    .h(px(if self.page == Page::Sources {
+                        350.
+                    } else {
+                        224.
+                    }))
+                    .max_h_full()
+                    .p_4()
+                    .gap_2()
+                    .rounded(px(14.))
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_sm()
+                    .text_color(t.foreground)
+                    .occlude()
+                    .child(
+                        row()
+                            .flex_none()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .child(
+                                Button::new("close-popup")
+                                    .small()
+                                    .ghost()
+                                    .icon(I::X)
+                                    .accessibility_label("Close")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_popup(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(body)
+                            .overflow_y_scrollbar()
+                            .id("popup-body"),
+                    ),
+            )
+    }
+
     pub(super) fn open_manual(
         &mut self,
         name: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = *(setting(name).field)(&mut self.c);
+        let current = self.numeric_value(name);
         let initial = if current == 0 {
             String::new()
         } else {
@@ -87,8 +214,9 @@ impl Still {
         cx.notify();
     }
 
-    fn close_manual(&mut self, cx: &mut Context<Self>) {
+    fn close_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor = None;
+        self.root_focus.focus(window, cx);
         self.page = if self.from_home {
             Page::Home
         } else {
@@ -98,8 +226,8 @@ impl Still {
     }
 
     fn submit_manual(&mut self, name: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.active || self.pending {
-            self.close_manual(cx);
+        if (self.state.active || self.pending) && name != "Replay length" {
+            self.close_manual(window, cx);
             return;
         }
         let Some(editor) = &self.editor else { return };
@@ -114,14 +242,11 @@ impl Still {
         };
         let mut next = self.c.clone();
         *(spec.field)(&mut next) = value;
-        if next.save().is_err() {
-            self.note("Cannot save preferences", true);
+        if !self.apply_settings(next) {
             cx.notify();
             return;
         }
-        self.c = next;
-        self.note("", false);
-        self.close_manual(cx);
+        self.close_manual(window, cx);
     }
 
     pub(super) fn manual(&self, name: &'static str, cx: &mut Context<Self>) -> Div {
@@ -130,9 +255,9 @@ impl Still {
         let invalid = spec.parse(&editor.read(cx).value()).is_none();
         stack()
             .gap_3()
-            .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
+            .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
                 cx.stop_propagation();
-                this.close_manual(cx);
+                this.close_manual(window, cx);
             }))
             .child(Input::new(editor).aria_label(name))
             .child(
@@ -151,13 +276,19 @@ impl Still {
                         Button::new("cancel-manual")
                             .ghost()
                             .label("Cancel")
-                            .on_click(cx.listener(move |this, _, _, cx| this.close_manual(cx))),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_manual(window, cx)
+                            })),
                     )
                     .child(
                         Button::new("save-manual")
                             .primary()
                             .label("Save")
-                            .disabled(invalid || self.state.active || self.pending)
+                            .disabled(
+                                invalid
+                                    || (self.state.active || self.pending)
+                                        && name != "Replay length",
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_manual(name, window, cx)
                             })),

@@ -19,17 +19,6 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Install Inno Setup
-        shell: pwsh
-        run: |
-          $installer = "$env:RUNNER_TEMP\innosetup.exe"
-          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe" -OutFile $installer
-          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0") {
-            throw "Inno Setup checksum did not match."
-          }
-          $process = Start-Process $installer -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$env:RUNNER_TEMP\innosetup`"" -Wait -WindowStyle Hidden -PassThru
-          if ($process.ExitCode -ne 0) { throw "Inno Setup failed." }
-
       - name: Install cargo-about
         shell: pwsh
         run: |
@@ -43,7 +32,12 @@ jobs:
 
       - name: Build installer
         shell: pwsh
-        run: .\Build-Installer.ps1 -Compiler "$env:RUNNER_TEMP\innosetup\ISCC.exe" -CargoAbout "$env:CARGO_ABOUT"
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Release tag does not match Cargo.toml."
+          }
+          .\Build-Installer.ps1 -CargoAbout "$env:CARGO_ABOUT"
 
       - name: Create checksum
         shell: pwsh

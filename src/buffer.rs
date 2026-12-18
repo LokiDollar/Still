@@ -131,7 +131,7 @@ pub struct Ring {
     limit: u64,
     ticks: u64,
     bytes: usize,
-    fragments: VecDeque<(u64, Arc<[u8]>)>,
+    fragments: VecDeque<(u64, Arc<Vec<u8>>)>,
 }
 
 impl Ring {
@@ -142,7 +142,12 @@ impl Ring {
         }
     }
 
-    pub fn push(&mut self, fragment: Arc<[u8]>) {
+    pub fn resize(&mut self, seconds: u32) {
+        self.limit = u64::from(seconds) * TIMESCALE;
+        self.trim();
+    }
+
+    pub fn push(&mut self, fragment: Arc<Vec<u8>>) {
         if self.limit == 0 || fragment.len() > MAX_BYTES {
             return;
         }
@@ -155,6 +160,10 @@ impl Ring {
         self.ticks = total;
         self.bytes += fragment.len();
         self.fragments.push_back((ticks, fragment));
+        self.trim();
+    }
+
+    fn trim(&mut self) {
         // Keep the whole fragment that crosses the requested start time.
         while let Some((oldest, _)) = self.fragments.front() {
             if self.bytes <= MAX_BYTES && self.ticks - oldest < self.limit {
@@ -166,7 +175,7 @@ impl Ring {
         }
     }
 
-    pub fn snapshot(&self, seconds: u32) -> Vec<Arc<[u8]>> {
+    pub fn snapshot(&self, seconds: u32) -> Vec<Arc<Vec<u8>>> {
         let mut remaining = u64::from(seconds) * TIMESCALE;
         let mut result = Vec::new();
         for (ticks, data) in self.fragments.iter().rev() {
@@ -198,7 +207,7 @@ mod tests {
         values.iter().flat_map(|n| n.to_be_bytes()).collect()
     }
 
-    fn fragment(duration: u32) -> Arc<[u8]> {
+    fn fragment(duration: u32) -> Arc<Vec<u8>> {
         let tfhd = atom(b"tfhd", &words(&[0x20008, 1, duration]));
         let trun = atom(b"trun", &words(&[1, 2, 100]));
         let traf = atom(b"traf", &[tfhd, trun].concat());
@@ -254,13 +263,21 @@ mod tests {
         ring.push(b.clone());
         assert_eq!(ring.duration(), 2.0);
         assert_eq!(ring.snapshot(10), [b.clone(), b.clone()]);
+        ring.resize(1);
+        assert_eq!(ring.duration(), 1.);
+        ring.resize(4);
+        assert_eq!(ring.duration(), 1.);
+        ring.push(b.clone());
+        assert_eq!(ring.duration(), 2.);
+        ring.resize(0);
+        assert_eq!(ring.bytes, 0);
         assert_eq!(saved, [a, b]);
     }
 }
 
 #[derive(Default)]
 pub struct Timeline {
-    ticks: [u64; 2],
+    ticks: [u64; 32],
 }
 impl Timeline {
     pub fn seconds(&self) -> f64 {
@@ -278,7 +295,10 @@ impl Timeline {
             let (_, mut head) = next_box(&mut traf).context("Missing track")?;
             let flags = word(&mut head).context("Missing flags")?;
             let id = word(&mut head).context("Missing track id")?;
-            ensure!((1..=2).contains(&id), "Unexpected track");
+            ensure!(
+                (1..=self.ticks.len() as u32).contains(&id),
+                "Unexpected track"
+            );
             let tick = &mut self.ticks[(id - 1) as usize];
             let default = if flags & 8 != 0 {
                 head = head

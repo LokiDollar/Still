@@ -3,7 +3,7 @@ use crate::source::Source;
 pub fn enabled() -> bool {
     std::env::args().any(|a| a == "--break-ui")
 }
-fn fixture(which: usize) -> Vec<Source> {
+pub(super) fn fixture(which: usize) -> Vec<Source> {
     let names = [
         "Q3 Board Deck — FINAL (revised) v12 [approved by legal].pdf — Aleksandra Wiśniewska-Kowalczyk",
         "J",
@@ -132,6 +132,11 @@ pub fn run() {
             }
             let view = cx.new(|cx| Still {
                 root_focus: cx.focus_handle(),
+                shape: Default::default(),
+                advanced: false,
+                update: Default::default(),
+                binding: None,
+                mixer: Default::default(),
                 page: Page::Home,
                 editor: None,
                 fixture: Some(0),
@@ -150,6 +155,7 @@ pub fn run() {
                 error: false,
                 desktop: None,
                 pending: false,
+                selecting_region: false,
             });
             view.update(cx, |this, _| {
                 this.set_data(if std::env::args().any(|a| a == "--worst") {
@@ -161,17 +167,18 @@ pub fn run() {
             let width = std::env::var("STILL_WIDTH")
                 .ok()
                 .and_then(|n| n.parse().ok())
-                .unwrap_or(406.);
+                .unwrap_or(512.);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(width), px(if width < 380. { 468. } else { 396. })),
+                    size(px(width), px(if width < 380. { 520. } else { 468. })),
                     cx,
                 ))),
-                window_min_size: Some(size(px(320.), px(360.))),
+                is_resizable: false,
                 icon: Some(desktop::window_icon()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Still · UI lab".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 ..Default::default()
