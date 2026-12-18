@@ -177,15 +177,17 @@ fn capture(
     // FFmpeg otherwise creates a CPU-sized filter pool for each stereo output.
     cmd.args(["-filter_threads", "1", "-filter_complex_threads", "1"]);
     plan.input(&mut cmd);
-    let fps = c.fps.to_string();
-    let mut graph = if synthetic {
-        format!("testsrc2=size={w}x{h}:rate={fps}")
+    let (mut graph, rate) = if synthetic {
+        (format!("testsrc2=size={w}x{h}:rate={}", c.fps), c.fps)
     } else if game::is_game(s) {
         game::graph(s, w, h, c.fps, c.cursor, &enc, backend)?
     } else {
-        format!(
-            "gfxcapture={}:capture_cursor={}:width={w}:height={h}:max_framerate={fps}:output_fmt=bgra",
-            s.filter, c.cursor as u8
+        (
+            format!(
+                "gfxcapture={}:capture_cursor={}:width={w}:height={h}:max_framerate={}:output_fmt=bgra",
+                s.filter, c.cursor as u8, c.fps
+            ),
+            c.fps,
         )
     };
     if !synthetic && !game::is_game(s) && (c.encoder == 4 || enc.ends_with("qsv")) {
@@ -213,6 +215,12 @@ fn capture(
             "0",
         ]);
     }
+    let bitrate = format!("{}M", c.mbps);
+    if enc.ends_with("_nvenc") {
+        // Bound bitrate bursts from complex scenes and replay keyframes.
+        // Otherwise the nominal bitrate can be exceeded even across a clip.
+        cmd.args(["-maxrate", &bitrate, "-bufsize", &bitrate]);
+    }
     if c.encoder == 4 {
         cmd.args(["-preset", if c.codec == 2 { "10" } else { "ultrafast" }]);
     }
@@ -220,13 +228,13 @@ fn capture(
         "-c:v",
         &enc,
         "-b:v",
-        &format!("{}M", c.mbps),
+        &bitrate,
         "-g",
-        &(c.fps / 2).max(1).to_string(),
+        &(rate / 2).max(1).to_string(),
         "-bf",
         "0",
         "-r",
-        &fps,
+        &rate.to_string(),
         "-fps_mode",
         "cfr",
         "-video_track_timescale",
@@ -367,6 +375,7 @@ fn notify(tx: &Notify, res: Result<String>) {
 struct Session {
     // Disconnect the bounded pipe before Process joins its reader threads.
     rx: mpsc::Receiver<Result<Data>>,
+    recycle: mpsc::SyncSender<Vec<u8>>,
     process: Process,
     game_display: Option<Source>,
     retry: Option<(Config, Source)>,
@@ -402,6 +411,7 @@ impl Session {
         let out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
         let (tx, rx) = mpsc::sync_channel(4);
+        let (recycle, spare) = mpsc::sync_channel(1);
         let (diagnostics, messages) = mpsc::channel();
         process.readers.push(thread::spawn(move || {
             let mut msg = String::new();
@@ -410,10 +420,14 @@ impl Session {
             let _ = diagnostics.send(msg);
         }));
         process.readers.push(thread::spawn(move || {
-            let result = buffer::read_stream(out, |v| {
-                tx.send(Ok(Arc::new(v)))
-                    .map_err(|_| anyhow::anyhow!("Stopped"))
-            });
+            let result = buffer::read_stream(
+                out,
+                || spare.try_recv().unwrap_or_default(),
+                |v| {
+                    tx.send(Ok(Arc::new(v)))
+                        .map_err(|_| anyhow::anyhow!("Stopped"))
+                },
+            );
             let msg = messages
                 .recv_timeout(std::time::Duration::from_millis(100))
                 .unwrap_or_default();
@@ -432,6 +446,7 @@ impl Session {
         let mut ses = Self {
             process,
             rx,
+            recycle,
             game_display: display.then(|| s.clone()),
             retry: (game && backend == game::Backend::Auto).then_some((c, s)),
             last_fragment: std::time::Instant::now(),
@@ -521,6 +536,12 @@ impl Session {
         if self.state.replay {
             self.ring.push(v);
             self.state.buffered = self.ring.duration().round() as u32;
+        } else if v.capacity() <= 8 * 1024 * 1024
+            && let Ok(bytes) = Arc::try_unwrap(v)
+        {
+            // Reuse one ordinary half-second fragment. Never block the writer
+            // or retain exceptional bitrate spikes and saved replay snapshots.
+            let _ = self.recycle.try_send(bytes);
         }
         Ok(())
     }
@@ -721,15 +742,10 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
         {
             let mut previous = session.take().unwrap();
             let state = previous.state.clone();
-            let backend = if previous.game_display.is_some() {
-                game::Backend::Window
-            } else {
-                game::Backend::Display
-            };
             let _ = previous.finish(true);
             drop(previous);
-            let retry =
-                Session::start(c, source, state.replay, backend, &tx).and_then(|mut next| {
+            let retry = Session::start(c, source, state.replay, game::Backend::Display, &tx)
+                .and_then(|mut next| {
                     if state.recording && state.replay {
                         next.begin()?;
                     }
@@ -852,7 +868,7 @@ mod tests {
         let mut ring = Ring::new(30);
         let mut init = None;
         let mut all = vec![];
-        buffer::read_stream(output.stdout.as_slice(), |v| {
+        buffer::read_stream(output.stdout.as_slice(), Vec::new, |v| {
             if init.is_none() {
                 init = Some(v)
             } else {
@@ -917,8 +933,24 @@ mod tests {
 #[test]
 #[ignore = "requires FFplay and hardware encoder"]
 fn windows_capture_moving_fixture() -> Result<()> {
+    moving_capture(false, 10)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires FFplay and NVIDIA NVENC"]
+fn game_capture_high_bitrate_moving_fixture() -> Result<()> {
+    moving_capture(true, 100)
+}
+
+#[cfg(test)]
+fn moving_capture(game_source: bool, mbps: u32) -> Result<()> {
     let title = format!("Still fixture {}", std::process::id());
-    let mut player = Command::new("ffplay.exe")
+    let mut player = Command::new("ffplay.exe");
+    if game_source {
+        player.arg("-fs");
+    }
+    let mut player = player
         .args([
             "-window_title",
             &title,
@@ -926,7 +958,11 @@ fn windows_capture_moving_fixture() -> Result<()> {
             "error",
             "-f",
             "lavfi",
-            "testsrc2=size=640x360:rate=30",
+            if game_source {
+                "testsrc2=size=1920x1080:rate=120"
+            } else {
+                "testsrc2=size=640x360:rate=30"
+            },
             "-t",
             "12",
         ])
@@ -935,13 +971,18 @@ fn windows_capture_moving_fixture() -> Result<()> {
         let s = (0..40)
             .find_map(|_| {
                 thread::sleep(std::time::Duration::from_millis(100));
-                crate::source::sources()
-                    .into_iter()
-                    .find(|s| s.label == title)
+                let sources = if game_source {
+                    game::games()
+                } else {
+                    crate::source::sources()
+                };
+                sources.into_iter().find(|s| s.label == title)
             })
             .context("Missing FFplay window")?;
         let config = Config {
-            fps: 30,
+            fps: if game_source { 60 } else { 30 },
+            mbps,
+            encoder: usize::from(game_source),
             system: false,
             mic: false,
             ..Default::default()
@@ -953,18 +994,25 @@ fn windows_capture_moving_fixture() -> Result<()> {
             game::Backend::Auto,
             &async_channel::unbounded().0,
         )?;
-        for _ in 0..5 {
+        for _ in 0..if game_source { 13 } else { 5 } {
             let blob = session
                 .rx
                 .recv_timeout(std::time::Duration::from_secs(4))??;
             session.chunk(blob)?;
         }
-        ensure!(session.ring.duration() >= 1.5, "Not enough frames");
+        ensure!(
+            session.ring.duration() >= if game_source { 5.5 } else { 1.5 },
+            "Not enough frames"
+        );
+        ensure!(
+            !game_source || session.game_display.is_none(),
+            "Game Capture should start with Windows Graphics Capture"
+        );
         // A constant frame count alone can hide a stalled capture. Decode a
         // replay of the moving test pattern and look for repeated images.
         let mut replay = session.init.as_ref().unwrap().as_ref().clone();
         let mut clock = buffer::Timeline::default();
-        for fragment in session.ring.snapshot(2) {
+        for fragment in session.ring.snapshot(if game_source { 6 } else { 2 }) {
             clock.write(&mut replay, &fragment)?;
         }
         drop(session);

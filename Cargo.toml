@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+bytemuck = "1"
 raw-window-handle = "0.6"
 image = { version = "0.25.10", default-features = false, features = ["ico", "png"] }
 gpui-kit = "=0.7.0"

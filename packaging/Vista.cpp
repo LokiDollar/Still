@@ -10,8 +10,8 @@ using namespace Gdiplus;
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 namespace {
-enum Part { Frame, Body, Desktop, Startup, Cancel, Primary };
-enum Step { Options, Installing, Ready };
+enum Part { Frame, Body, Progress, Desktop, Startup, Cancel, Primary };
+enum Step { Options, Installing, Ready, Failed };
 Step step;
 UINT dpi;
 ULONG_PTR token;
@@ -53,11 +53,12 @@ void paintPage(Graphics& g) {
         g.DrawLine(&pen, 466, 18, 475, 27);
         g.DrawLine(&pen, 466, 27, 475, 18);
     }
-    const wchar_t* titles[] = {L"Install Still", L"Installing Still\u2026", L"Still is ready"};
+    const wchar_t* titles[] = {L"Install Still", L"Installing Still\u2026", L"Still is ready", L"Setup could not finish"};
     const wchar_t* descriptions[] = {
         L"Set up the recorder and FFmpeg for your Windows account.",
         L"Setting up the recorder and FFmpeg\u2026",
-        L"Open Still now or find it in the Start menu."
+        L"Open Still now or find it in the Start menu.",
+        L"Close Still and try again. Check that you have free disk space."
     };
     label(g, titles[step], 21, 22, 179, 455, 29, text, true);
     label(g, descriptions[step], 13, 23, 211, 456, 19, muted);
@@ -65,6 +66,23 @@ void paintPage(Graphics& g) {
         SolidBrush well(Color(0xff23232d));
         rounded(g, well, 24, 245, 454, 36, 12);
         label(g, destination, 13, 32, 245, 436, 36, text);
+    }
+}
+
+void paintProgress(Graphics& g, HWND control) {
+    PBRANGE range = {};
+    SendMessage(control, PBM_GETRANGE, 0, reinterpret_cast<LPARAM>(&range));
+    const int position = int(SendMessage(control, PBM_GETPOS, 0, 0));
+    const int span = range.iHigh - range.iLow;
+    const int progress = span > 0 ? MulDiv(position - range.iLow, 454, span) : 0;
+    const int width = max(0, min(454, progress));
+
+    SolidBrush track(Color(0xff30303c));
+    rounded(g, track, 0, 0, 454, 10, 10);
+    if (width > 0) {
+        LinearGradientBrush fill(Point(0, 0), Point(454, 0),
+                                 Color(0xffad95fa), Color(0xffc4aeff));
+        rounded(g, fill, 0, 0, width, 10, min(width, 10));
     }
 }
 
@@ -91,27 +109,43 @@ void paintControl(Graphics& g, HWND control, Part part, bool hover) {
         rounded(g, track, 419, 5, 34, 19, 19);
         SolidBrush thumb(on ? Color(0xff241b3d) : text);
         g.FillEllipse(&thumb, on ? 437 : 422, 8, 13, 13);
+        if (focus) {
+            Pen ring(Color(0xffe4d9ff));
+            g.DrawEllipse(&ring, 415, 2, 41, 25);
+        }
     } else {
         bool primary = part == Primary;
         Color left(primary ? 0xffc4aeff : 0xff282831), right(primary ? 0xffad95fa : 0xff282831);
         LinearGradientBrush fill(Point(0, 0), Point(105, 37), left, right);
-        rounded(g, fill, 0, 0, 104, 36, 19);
+        // Keep the outer contour fixed. Inset the face and its corner radius
+        // together so the focus band stays inside the control at every DPI.
+        constexpr int width = 104, height = 36, diameter = 19;
+        const int inset = focus ? 2 : 0;
+        if (focus) {
+            SolidBrush ring(primary ? Color(0xfff7f3ff) : Color(0xffc4aeff));
+            rounded(g, ring, 0, 0, width, height, diameter);
+        }
+        auto face = [&](const Brush& brush) {
+            rounded(g, brush, inset, inset, width - 2*inset, height - 2*inset, diameter - 2*inset);
+        };
+        face(fill);
         if (pressed || hover) {
             SolidBrush tint(Color(pressed ? 0x29000000 : 0x1cffffff));
-            rounded(g, tint, 0, 0, 104, 36, 19);
+            face(tint);
         }
-        label(g, title, 14, 0, 0, 104, 36, primary ? Color(0xff211932) : text, true, true);
-    }
-    if (focus) {
-        Pen ring(Color(0xffe4d9ff));
-        if (part == Desktop || part == Startup) g.DrawEllipse(&ring, 415, 2, 41, 25);
-        else g.DrawRectangle(&ring, 10, 5, 84, 26);
+        label(g, title, 14, 0, 0, width, height, primary ? Color(0xff211932) : text, true, true);
     }
 }
 
 LRESULT CALLBACK draw(HWND wnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
     Part part = Part(id);
     if (msg == WM_NCDESTROY) RemoveWindowSubclass(wnd, draw, id);
+    if (part >= Desktop && (msg == WM_SETFOCUS || msg == WM_KILLFOCUS ||
+                            msg == WM_UPDATEUISTATE || msg == BM_SETSTATE)) {
+        LRESULT result = DefSubclassProc(wnd, msg, wp, lp);
+        InvalidateRect(wnd, nullptr, FALSE);
+        return result;
+    }
     if (part == Body && HIWORD(lp) < px(45) && step != Installing) {
         if (msg == WM_LBUTTONDOWN && LOWORD(lp) < px(450))
             return SendMessage(GetParent(wnd), WM_NCLBUTTONDOWN, HTCAPTION, 0);
@@ -145,6 +179,7 @@ LRESULT CALLBACK draw(HWND wnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWO
         g.ScaleTransform(dpi / 96.f, dpi / 96.f);
         if (part == Frame) label(g, footer, 12, 23, 338, 224, 37, muted);
         else if (part == Body) paintPage(g);
+        else if (part == Progress) paintProgress(g, wnd);
         else paintControl(g, wnd, part, bool(data));
     }
     if (part == Body) {
@@ -214,10 +249,18 @@ extern "C" __declspec(dllexport) void Page(HWND window, int string_size, LPTSTR 
     for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
         if (child != primary && child != cancel && child != page) ShowWindow(child, SW_HIDE);
     }
-    if (step == Installing) {
+    if (step == Installing || step == Failed) {
         for (HWND child = GetWindow(page, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
-            if (GetDlgCtrlID(child) == 1004) MoveWindow(child, px(24), px(260), px(454), px(10), TRUE);
-            else ShowWindow(child, SW_HIDE);
+            // Keep the native control and its real range and position.
+            // Paint it like the rest of Vista, including during extraction.
+            if (step == Installing && GetDlgCtrlID(child) == 1004) {
+                SetWindowLong(child, GWL_STYLE, GetWindowLong(child, GWL_STYLE) & ~WS_BORDER);
+                SetWindowLong(child, GWL_EXSTYLE, GetWindowLong(child, GWL_EXSTYLE) &
+                              ~(WS_EX_STATICEDGE | WS_EX_CLIENTEDGE));
+                place(child, Progress, 24, 260, 454, 10);
+                SetWindowPos(child, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE |
+                             SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED);
+            } else ShowWindow(child, SW_HIDE);
         }
     }
     SetWindowLong(page, GWL_STYLE, GetWindowLong(page, GWL_STYLE) | WS_CLIPCHILDREN);
@@ -225,10 +268,14 @@ extern "C" __declspec(dllexport) void Page(HWND window, int string_size, LPTSTR 
     // NSIS disables Cancel on the last page. Keep the caption close
     // action available there so users can finish without launching.
     EnableWindow(cancel, step != Installing);
-    ShowWindow(cancel, step == Options ? SW_SHOW : SW_HIDE);
-    ShowWindow(primary, step == Installing ? SW_HIDE : SW_SHOW);
+    if (step == Failed) {
+        RemoveWindowSubclass(cancel, draw, Cancel);
+        place(cancel, Primary, 373, 338, 105, 37);
+    }
+    ShowWindow(cancel, step == Options || step == Failed ? SW_SHOW : SW_HIDE);
+    ShowWindow(primary, step == Options || step == Ready ? SW_SHOW : SW_HIDE);
     SetWindowText(primary, step == Ready ? L"Open Still" : L"Install");
-    SetWindowText(cancel, L"Cancel");
+    SetWindowText(cancel, step == Failed ? L"Close" : L"Cancel");
     SendMessage(window, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
     InvalidateRect(window, nullptr, TRUE);
 }

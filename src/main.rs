@@ -841,6 +841,31 @@ impl Render for Still {
                             ),
                     ),
             };
+        let content = div().flex_1().min_h_0().child(body).child(div().h_4());
+        let scroll = if self.page == Page::Settings {
+            content
+                .id("preferences")
+                .overflow_y_scroll()
+                .into_any_element()
+        } else {
+            content
+                .overflow_y_scrollbar()
+                .id(match if overlay { Page::Home } else { self.page } {
+                    Page::Sources => "source-list",
+                    Page::Games => "games",
+                    Page::Displays => "displays",
+                    Page::Windows => "windows",
+                    Page::Shortcuts => "shortcuts",
+                    Page::Mixer => "mixer",
+                    Page::Home => "home",
+                    Page::Settings => unreachable!(),
+                    Page::Manual(_) => "manual-body",
+                    Page::Options(n) => n,
+                    Page::Discard => "discard-body",
+                })
+                .into_any_element()
+        };
+
         let layout = stack()
             .size_full()
             .max_w(rems(34.))
@@ -852,27 +877,7 @@ impl Render for Still {
             .when(home && !show_status, |v| {
                 v.child(div().flex().child(self.status(cx)))
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(body)
-                    .child(div().h_4())
-                    .overflow_y_scrollbar()
-                    .id(match if overlay { Page::Home } else { self.page } {
-                        Page::Sources => "source-list",
-                        Page::Games => "games",
-                        Page::Displays => "displays",
-                        Page::Windows => "windows",
-                        Page::Shortcuts => "shortcuts",
-                        Page::Mixer => "mixer",
-                        Page::Home => "home",
-                        Page::Settings => "preferences",
-                        Page::Manual(_) => "manual-body",
-                        Page::Options(n) => n,
-                        Page::Discard => "discard-body",
-                    }),
-            )
+            .child(scroll)
             .when(self.page == Page::Settings, |v| {
                 v.child(self.update_footer(cx))
             })
@@ -901,9 +906,12 @@ impl Render for Still {
             .size_full()
             .bg(t.background)
             .justify_center()
-            .track_focus(&self.root_focus)
+            .when(self.editor.is_none(), |v| v.track_focus(&self.root_focus))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && this.overlay() {
+                if event.keystroke.key == "escape" && matches!(this.page, Page::Manual(_)) {
+                    this.close_manual(window, cx);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && this.overlay() {
                     this.dismiss_popup(window, cx);
                     cx.stop_propagation();
                 } else {

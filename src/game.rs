@@ -20,22 +20,21 @@ impl Target {
         self.hz.map_or(requested, |hz| requested.min(hz))
     }
 
-    fn use_display(&self, foreground: bool, backend: Backend) -> Result<bool> {
-        let eligible = self.fullscreen && foreground;
-        if backend == Backend::Display {
-            ensure!(
-                eligible,
-                "Bring the game fullscreen on the primary display to use desktop duplication."
-            );
-        }
-        Ok(eligible && backend != Backend::Window)
+    fn display_eligible(&self, foreground: bool) -> bool {
+        self.fullscreen && foreground
+    }
+
+    fn sample_rate(&self, fps: u32) -> u32 {
+        // A capture cap equal to the output rate can skip a whole slot when
+        // Windows delivers a frame late. Sample up to twice as often, then
+        // select frames on the output clock before they reach the encoder.
+        self.rate(fps.saturating_mul(2))
     }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Backend {
     Auto,
-    Window,
     Display,
 }
 
@@ -167,7 +166,7 @@ pub fn graph(
     cursor: bool,
     encoder: &str,
     backend: Backend,
-) -> Result<String> {
+) -> Result<(String, u32)> {
     ensure!(
         w >= 2 && h >= 2 && w.is_multiple_of(2) && h.is_multiple_of(2) && fps > 0,
         "Invalid game recording dimensions or frame rate."
@@ -175,47 +174,36 @@ pub fn graph(
     let _dpi = PhysicalPixels::enter();
     let (hwnd, pid) = identity(s)?;
     let target = inspect(hwnd, pid)?;
-    let foreground = unsafe { GetForegroundWindow() } == hwnd;
-    // Windows Graphics Capture can scale in its own D3D pipeline. Prefer
-    // that path for downscaling instead of starting a second scaling filter
-    // that some duplication surfaces do not support.
-    let display = target.use_display(foreground, backend)?
-        && (backend == Backend::Display || target.size == (w, h));
-    Ok(chain(
-        hwnd as usize,
-        display,
-        (w, h),
-        target.size,
-        target.rate(fps),
-        cursor,
-        encoder,
-    ))
-}
-
-fn chain(
-    hwnd: usize,
-    display: bool,
-    (w, h): (u32, u32),
-    native: (u32, u32),
-    fps: u32,
-    cursor: bool,
-    encoder: &str,
-) -> String {
+    let fps = target.rate(fps);
+    let display = backend == Backend::Display;
+    if display {
+        ensure!(
+            target.display_eligible(unsafe { GetForegroundWindow() } == hwnd),
+            "Bring the game fullscreen on the primary display to use desktop duplication."
+        );
+    }
     let mouse = cursor as u8;
-    let mut graph = if display {
+    let source = if display {
         format!("ddagrab=output_idx=0:draw_mouse={mouse}:framerate={fps}:output_fmt=bgra")
     } else {
+        let sample_rate = target.sample_rate(fps);
         format!(
-            "gfxcapture=hwnd={hwnd}:capture_cursor={mouse}:width={w}:height={h}:resize_mode=scale_aspect:max_framerate={fps}:output_fmt=bgra"
+            "gfxcapture=hwnd={hwnd_as_int}:capture_cursor={mouse}:width={w}:height={h}:resize_mode=scale_aspect:max_framerate={sample_rate}:output_fmt=bgra,fps={fps}",
+            hwnd_as_int = hwnd as usize,
         )
     };
+    let resize = (display && target.size != (w, h)).then_some((w, h));
+    Ok((convert(source, resize, encoder), fps))
+}
+
+fn convert(mut graph: String, resize: Option<(u32, u32)>, encoder: &str) -> String {
     if encoder.ends_with("_nvenc") || encoder.ends_with("_amf") {
-        if display && native != (w, h) {
+        if let Some((w, h)) = resize {
             graph.push_str(&format!(",scale_d3d11=width={w}:height={h}:format=nv12"));
         }
     } else {
         graph.push_str(",hwdownload,format=bgra");
-        if display && native != (w, h) {
+        if let Some((w, h)) = resize {
             graph.push_str(&format!(",scale={w}:{h}"));
         }
         graph.push_str(if encoder.ends_with("_qsv") {
@@ -238,14 +226,10 @@ mod tests {
             hz: Some(60),
             size: (1920, 1080),
         };
-        assert!(target.use_display(true, Backend::Auto).unwrap());
-        assert!(!target.use_display(true, Backend::Window).unwrap());
-        assert!(!target.use_display(false, Backend::Auto).unwrap());
-        assert!(target.use_display(true, Backend::Display).unwrap());
-        assert!(target.use_display(false, Backend::Display).is_err());
+        assert!(target.display_eligible(true));
+        assert!(!target.display_eligible(false));
         target.fullscreen = false;
-        assert!(target.use_display(true, Backend::Display).is_err());
-        assert!(!target.use_display(true, Backend::Auto).unwrap());
+        assert!(!target.display_eligible(true));
     }
 
     #[test]
@@ -262,29 +246,31 @@ mod tests {
     }
 
     #[test]
-    fn window_is_bound_to_handle() {
-        let g = chain(123, false, (1280, 720), (1920, 1080), 60, false, "h264_qsv");
-        assert!(g.starts_with("gfxcapture=hwnd=123:capture_cursor=0:width=1280:height=720"));
-        assert!(g.ends_with(",hwdownload,format=bgra,format=nv12"));
-        assert!(!g.contains("monitor"));
+    fn game_sampling_headroom_respects_display_refresh() {
+        let mut target = Target {
+            fullscreen: false,
+            hz: Some(319),
+            size: (1920, 1080),
+        };
+        assert_eq!(target.sample_rate(60), 120);
+        target.hz = Some(75);
+        assert_eq!(target.sample_rate(60), 75);
+        assert_eq!(target.sample_rate(target.rate(120)), 75);
     }
 
     #[test]
-    fn duplication_scales_after_capture() {
-        let native = chain(
-            123,
-            true,
-            (1920, 1080),
-            (1920, 1080),
-            60,
-            true,
-            "h264_nvenc",
+    fn scales_duplication_surfaces_on_the_gpu_with_nvenc() {
+        let native = convert("ddagrab".into(), None, "h264_nvenc");
+        assert_eq!(native, "ddagrab");
+        let scaled = convert("ddagrab".into(), Some((1280, 720)), "h264_nvenc");
+        assert_eq!(
+            scaled,
+            "ddagrab,scale_d3d11=width=1280:height=720:format=nv12"
         );
-        assert!(!native.contains("scale") && !native.contains("hwdownload"));
-        let g = chain(123, true, (1280, 720), (1920, 1080), 30, true, "h264_nvenc");
-        assert!(g.starts_with("ddagrab=output_idx=0:draw_mouse=1:framerate=30"));
-        assert!(g.ends_with(",scale_d3d11=width=1280:height=720:format=nv12"));
-        let g = chain(123, true, (1280, 720), (1920, 1080), 30, true, "libx264");
-        assert!(g.ends_with(",hwdownload,format=bgra,scale=1280:720,format=yuv420p"));
+        let cpu = convert("ddagrab".into(), Some((1280, 720)), "libx264");
+        assert_eq!(
+            cpu,
+            "ddagrab,hwdownload,format=bgra,scale=1280:720,format=yuv420p"
+        );
     }
 }

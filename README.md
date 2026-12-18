@@ -12,7 +12,7 @@ Built with Rust, GPUI Kit, Windows Graphics Capture and FFmpeg. [Install Still](
 2. Quit Still from the system tray if it is open. Run the installer, choose whether to create a desktop shortcut or start Still at sign-in, then click **Install**.
 3. Click **Open Still** or select **Still** from the Start menu.
 
-Version 0.3.0 bundles FFmpeg. Setup and recording both work offline after you download the installer. Earlier installers download FFmpeg during setup. The installer is unsigned, so Windows may show a SmartScreen prompt. You can find the SHA-256 checksum on the [release page](https://github.com/LokiDollar/Still/releases/latest).
+Setup bundles FFmpeg. Installation and recording work offline after you download the installer. The installer is unsigned, so Windows may show a SmartScreen prompt. A failed install displays a message and a Close button. Quit Still from the system tray and check your free disk space before retrying. Find the SHA-256 checksum on the [release page](https://github.com/LokiDollar/Still/releases/latest).
 
 To uninstall, quit Still from the tray and remove it from **Settings → Apps → Installed apps**. Your recordings and preferences stay on your computer.
 
@@ -49,7 +49,7 @@ Open **Settings → Keyboard shortcuts**. Select an action and press a key combi
 
 Select **Capture source → Game** and choose the game by its window title. To capture a fullscreen game, switch back to the game and press the record shortcut.
 
-Still uses DXGI Desktop Duplication for eligible foreground games at full resolution on the primary display. This mode includes overlays and stops if the game loses fullscreen focus. For downscaled video, windowed games and other displays, Still uses Windows Graphics Capture. If the first backend fails at startup, Still tries the other backend when the game meets its requirements. Protected content and some exclusive fullscreen games can block capture. Try borderless mode. Still does not inject code into games.
+Game Capture starts with Windows Graphics Capture and follows the selected game window in windowed or fullscreen mode. Still can sample the game more frequently than the output frame rate to smooth frame pacing. The encoder receives only the selected output rate, capped at the display refresh rate when known. If window capture fails before delivering video, Still can fall back to DXGI Desktop Duplication for an eligible foreground game on the primary display. That fallback includes overlays and stops when the game loses fullscreen focus. Protected content and some exclusive fullscreen games can block capture. Try borderless mode. Still does not inject code into games.
 
 ### Audio mixer
 
@@ -64,9 +64,9 @@ With per-app audio off, separate tracks can contain the system sound and microph
 
 ### Quality and manual settings
 
-Still uses a fixed landscape window for recording and a portrait window for Settings. The windows adjust to the available screen space.
+Still uses a fixed landscape window for recording and a portrait window for Settings. The windows adjust to the available screen space. Use the mouse wheel or touchpad to scroll through Settings.
 
-Stop recording and disable replay before you change video settings or audio sources. Select a resolution, frame rate or bitrate below the illustrated source panel. Click a preset to apply it, or enter a whole number and press Enter to save. Press Escape to cancel. To change all three values together, use **Settings → Quality**. Find the encoder and codec under **Settings → Video → Advanced**.
+Stop recording and disable replay before you change video settings or audio sources. Select a resolution, frame rate or bitrate below the illustrated source panel. Click a preset to apply it. For a custom value, click the field or press Tab. Enter a whole number and press Enter to save. Press Escape to cancel. To change all three values together, use **Settings → Quality**. Find the encoder and codec under **Settings → Video → Advanced**.
 
 | Setting | Accepted values |
 | --- | --- |
@@ -84,13 +84,13 @@ The recorder preserves the source aspect ratio and avoids upscaling. Selecting a
 | High | 1440p | 60 fps | 20 Mbps | 150 MB |
 | Ultra | Native | 60 fps | 50 Mbps | 375 MB |
 
-These decimal MB estimates exclude audio and container overhead. Actual bitrate varies. Start with Eco for desktop tutorials or Balanced for motion. H.264 is the default. HEVC and AV1 require compatible encoders and playback software.
+These decimal MB estimates exclude audio and container overhead. Actual bitrate varies with scene complexity and encoder. NVENC limits bitrate bursts to keep files and replay memory use more predictable. Start with Eco for desktop tutorials or Balanced for motion. H.264 is the default. HEVC and AV1 require compatible encoders and playback software.
 
 ## Performance
 
-### Fullscreen game capture with audio
+### Earlier fullscreen benchmark with audio
 
-A release build captured a moving, fullscreen FFplay pattern and a quiet test tone in the tray. The test used 1080p60, DXGI Desktop Duplication, an RTX 4060, H.264 NVENC, a 100 Mbps target, separate app tracks and a muted microphone. The replay length started at 10 seconds and changed to 6 seconds during recording.
+The v0.3.0 capture pipeline recorded a moving, fullscreen FFplay pattern and a quiet test tone in the tray. The test used 1080p60, DXGI Desktop Duplication, an RTX 4060, H.264 NVENC, a 100 Mbps target, separate app tracks and a muted microphone. The replay length started at 10 seconds and changed to 6 seconds during recording.
 
 | Activity | Elapsed time | Average CPU | Mean working set | Peak sampled working set |
 | --- | ---: | ---: | ---: | ---: |
@@ -123,7 +123,7 @@ The rows overlap. Windows reported very little CPU time during the short simulta
 - **Replay keeps compressed video in RAM.** The [rolling buffer](src/buffer.rs) retains complete MP4 fragments and evicts old ones. Replay alone does not continuously write a video file. At 10 Mbps, 30 seconds of video needs about 36 MiB before audio and overhead.
 - **Saving avoids another encode.** The recorder shares references to buffered fragments, adjusts their timestamps and uses FFmpeg stream copy to finalize the MP4. This avoids another lossy compression pass.
 
-The **128 MiB limit applies only to the rolling buffer**. It excludes the interface, FFmpeg, GPU memory and fragments still in use by saves. Still retains the selected duration plus the fragment that crosses the start time. At 10 Mbps, a 5-second replay needs about 6 MiB of video. At high bitrates the memory cap can shorten clips. At 50 Mbps the cap holds roughly 21 seconds of video. Clip boundaries follow keyframes and can differ slightly from the requested duration.
+The **128 MiB limit applies only to the rolling buffer**. It excludes the interface, FFmpeg, GPU memory and fragments still in use by saves. Still retains the selected duration plus the fragment that crosses the start time. At 10 Mbps, a 5-second replay needs about 6 MiB of video. At high bitrates the memory cap can shorten clips. At an actual video bitrate of 50 Mbps the cap holds roughly 21 seconds of video. At 100 Mbps it holds roughly 10 seconds before audio and container overhead. Clip boundaries follow keyframes and can differ slightly from the requested duration.
 
 ### How to interpret the measurements
 
@@ -179,9 +179,9 @@ Run `cargo run -- --break-ui` for the debug-only UI lab. It simulates empty, sin
 ## Troubleshooting and limitations
 
 - **No encoder available.** Try H.264 and Automatic. If hardware encoding is unavailable, select Software explicitly.
-- **Missing or frozen video.** A minimized or protected window can stop delivering frames. Try a visible window or use borderless mode for a game. Region capture is limited to one display.
+- **Missing or frozen video.** A minimized or protected window can stop delivering frames. Try a visible window or use borderless mode for a game. If playback stutters, try another player with hardware decoding. A file can decode correctly and still contain repeated frames from capture. If the game or encoder is overloaded, try a lower frame rate or resolution. Region capture is limited to one display.
 - **Interrupted recording.** Leave space for both the temporary file and the final MP4. Still attempts recovery on startup. The last incomplete fragment may be lost.
-- **Compatibility.** This is an unsigned development build. Windows 10, AMD and Intel paths, long gaming sessions, device changes and crash recovery need broader testing. Make a short test recording before relying on it.
+- **Compatibility.** The Windows installer is unsigned. Windows 10, AMD and Intel paths, long gaming sessions, device changes and crash recovery need broader testing. Make a short test recording before relying on it.
 
 ## License
 

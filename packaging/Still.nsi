@@ -32,9 +32,10 @@ Var desktopLink
 Var startupLink
 Var migrate
 Var updateMode
+Var installComplete
 
 Page custom Options SaveOptions
-Page instfiles "" Progress
+Page instfiles "" Progress FinishProgress
 Page custom Ready Launch
 UninstPage uninstConfirm
 UninstPage instfiles
@@ -123,6 +124,14 @@ Function Progress
     Vista::Page /NOUNLOAD 1 $0
 FunctionEnd
 
+Function FinishProgress
+    ${If} $installComplete != 1
+        FindWindow $0 "#32770" "" $HWNDPARENT
+        Vista::Page /NOUNLOAD 3 $0
+        Abort
+    ${EndIf}
+FunctionEnd
+
 Function Ready
     nsDialogs::Create 1018
     Pop $0
@@ -183,6 +192,7 @@ Section "Still"
         Delete "$INSTDIR\unins000.dat"
         Delete "$INSTDIR\unins000.exe"
     ${EndIf}
+    StrCpy $installComplete 1
 SectionEnd
 
 Function .onInstSuccess

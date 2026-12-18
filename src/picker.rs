@@ -85,7 +85,7 @@ impl Still {
         let mut view = stack().gap_1();
         if self.page == Page::Games {
             view = view.child(div().text_xs().text_color(t.muted_foreground).px_2().pb_2()
-                .child("Select the game by its window title. Fullscreen capture includes overlays and stops when you switch apps."));
+                .child("Select the game by its window title. If Still falls back to display capture, it includes overlays and stops when you switch apps."));
         }
         const PAGE_SIZE: usize = 8;
         let pages = self.list.len().div_ceil(PAGE_SIZE);

@@ -109,7 +109,11 @@ impl Still {
                 }
                 (
                     name,
-                    stack().gap_3().child(choices).child(self.manual(name, cx)),
+                    stack()
+                        .p_1()
+                        .gap_3()
+                        .child(choices)
+                        .child(self.manual(name, cx)),
                 )
             }
             _ => unreachable!(),
@@ -205,16 +209,14 @@ impl Still {
             },
         )
         .detach();
-        editor.update(cx, |input, cx| {
-            input.focus(window, cx);
-            input.select_all(window, cx);
-        });
+        // Opening the choices does not mean the user wants to edit the value.
+        self.root_focus.focus(window, cx);
         self.editor = Some(editor);
         self.page = Page::Manual(name);
         cx.notify();
     }
 
-    fn close_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_manual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor = None;
         self.root_focus.focus(window, cx);
         self.page = if self.from_home {
@@ -254,12 +256,27 @@ impl Still {
         let spec = setting(name);
         let invalid = spec.parse(&editor.read(cx).value()).is_none();
         stack()
+            // Place the keyboard starting point just before the input in tab order.
+            .track_focus(&self.root_focus)
+            // Leave room for the focus ring inside the scroll viewport.
+            .when(!self.from_home, |v| v.p_1())
             .gap_3()
             .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
                 cx.stop_propagation();
                 this.close_manual(window, cx);
             }))
-            .child(Input::new(editor).aria_label(name))
+            .child(
+                div()
+                    .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        if event.button == MouseButton::Left
+                            && let Some(editor) = &this.editor
+                            && editor.focus_handle(cx).is_focused(window)
+                        {
+                            this.root_focus.focus(window, cx);
+                        }
+                    }))
+                    .child(Input::new(editor).aria_label(name)),
+            )
             .child(
                 div()
                     .text_xs()

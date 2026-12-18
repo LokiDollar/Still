@@ -558,7 +558,6 @@ fn mix(
 ) {
     let mut deadline = Instant::now() + PERIOD;
     let mut block = vec![[0.0; 2]; BLOCK * plan.names.len()];
-    let mut bytes = vec![0u8; block.len() * 8];
     let mut levels = vec![1.0f32; plan.names.len()];
     let mut peaks = vec![0.0f32; plan.names.len()];
     loop {
@@ -577,13 +576,15 @@ fn mix(
         for source in &devices {
             add_source(&plan, source, &mut block);
         }
-        for source in apps.lock().unwrap().values() {
-            if let Kind::App(key) = &source.kind
-                && plan.assign(key)
-            {
-                labels.lock().unwrap().clone_from(&plan.names);
+        if plan.settings.enabled && plan.system {
+            for source in apps.lock().unwrap().values() {
+                if let Kind::App(key) = &source.kind
+                    && plan.assign(key)
+                {
+                    labels.lock().unwrap().clone_from(&plan.names);
+                }
+                add_source(&plan, source, &mut block);
             }
-            add_source(&plan, source, &mut block);
         }
         // One linked stereo limiter per track. Attenuate before overload and release gradually.
         peaks.fill(0.);
@@ -595,27 +596,35 @@ fn mix(
         for (level, peak) in levels.iter_mut().zip(&peaks) {
             *level = (*level + 0.025).min(1.0 / peak.max(1.0));
         }
-        for (frame, level) in block.iter_mut().zip(levels.iter().cycle()) {
-            frame[0] *= level;
-            frame[1] *= level;
-        }
-        for (dst, sample) in bytes
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(block.iter().flatten())
-        {
-            dst.copy_from_slice(&sample.clamp(-1.0, 1.0).to_le_bytes());
-        }
-        if input.write_all(&bytes).is_err() {
+        if input.write_all(pcm(&mut block, &levels)).is_err() {
             break;
         }
     }
 }
 
+fn pcm<'a>(block: &'a mut [Frame], levels: &[f32]) -> &'a [u8] {
+    for (frame, level) in block.iter_mut().zip(levels.iter().cycle()) {
+        frame[0] = (frame[0] * level).clamp(-1.0, 1.0);
+        frame[1] = (frame[1] * level).clamp(-1.0, 1.0);
+    }
+    // Windows uses little-endian floats. The interleaved block already has
+    // FFmpeg's f32le layout, including when separate tracks are enabled.
+    bytemuck::cast_slice(block)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pcm_is_interleaved_limited_and_reuses_the_mix() {
+        let mut block = [[3., -3.], [0.25, -0.5], [-1., 0.5], [0.5, -1.]];
+        let start = block.as_ptr().cast::<u8>();
+        let bytes = pcm(&mut block, &[0.5, 1.]);
+        assert_eq!(bytes.as_ptr(), start);
+        let expected = [1., -1., 0.25, -0.5, -0.5, 0.25, 0.5, -1.];
+        assert_eq!(bytes, expected.map(f32::to_le_bytes).as_flattened());
+    }
 
     fn source(kind: Kind, frame: Frame) -> Source {
         let queue = new_queue();

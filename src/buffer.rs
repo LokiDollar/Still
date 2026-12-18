@@ -24,15 +24,26 @@ fn header(input: &mut impl Read, bytes: &mut [u8; 16]) -> Result<(usize, usize)>
     Ok((len, size as usize))
 }
 
-pub fn read_stream(input: impl Read, mut emit: impl FnMut(Vec<u8>) -> Result<()>) -> Result<()> {
+pub fn read_stream(
+    input: impl Read,
+    mut spare: impl FnMut() -> Vec<u8>,
+    mut emit: impl FnMut(Vec<u8>) -> Result<()>,
+) -> Result<()> {
     let mut input = BufReader::new(input);
     let mut bytes = [0; 16];
     let mut pending = Vec::new();
+    let mut used = 0;
     let mut initialized = false;
     while !input.fill_buf()?.is_empty() {
         let (len, size) = header(&mut input, &mut bytes)?;
-        let complete = match (&bytes[4..8], initialized, pending.is_empty()) {
-            (b"ftyp", false, true) | (b"moof", true, true) => false,
+        let complete = match (&bytes[4..8], initialized, used == 0) {
+            (b"ftyp", false, true) => false,
+            (b"moof", true, true) => {
+                // Wait for the next header before checking for a returned buffer.
+                // Keep initialized bytes so large payloads need no second zero fill.
+                pending = spare();
+                false
+            }
             (b"moov", false, false) | (b"mdat", true, false) => true,
             (b"ftyp" | b"moov" | b"moof" | b"mdat", _, _) => bail!("unexpected MP4 box order"),
             _ => {
@@ -44,21 +55,28 @@ pub fn read_stream(input: impl Read, mut emit: impl FnMut(Vec<u8>) -> Result<()>
                 continue;
             }
         };
-        let end = pending.len() + size;
+        let end = used + size;
         ensure!(end <= MAX_BYTES, "MP4 fragment exceeds buffer capacity");
-        pending.extend_from_slice(&bytes[..len]);
-        let start = pending.len();
-        pending.resize(end, 0);
-        input.read_exact(&mut pending[start..])?;
+        if complete && pending.capacity() > end.saturating_mul(2).max(256 * 1024) {
+            // Do not pin a large action scene's allocation through an idle scene.
+            pending.truncate(used);
+            pending.shrink_to(end);
+        }
+        if pending.len() < end {
+            pending.reserve_exact(end - pending.len());
+            pending.resize(end, 0);
+        }
+        pending[used..used + len].copy_from_slice(&bytes[..len]);
+        input.read_exact(&mut pending[used + len..end])?;
+        used = end;
         if complete {
+            pending.truncate(used);
             emit(std::mem::take(&mut pending))?;
+            used = 0;
             initialized = true;
         }
     }
-    ensure!(
-        initialized && pending.is_empty(),
-        "incomplete fragmented MP4 stream"
-    );
+    ensure!(initialized && used == 0, "incomplete fragmented MP4 stream");
     Ok(())
 }
 
@@ -221,16 +239,68 @@ mod tests {
         let free = atom(b"free", &[0; 10]);
         let stream = [&init[..], &free, &media, &media, &atom(b"mfra", &[])].concat();
         let mut output = Vec::new();
-        read_stream(&stream[..], |data| {
+        read_stream(&stream[..], Vec::new, |data| {
             output.push(data);
             Ok(())
         })
         .unwrap();
         assert_eq!(output, [init, media.to_vec(), media.to_vec()]);
         for cut in [1, 8, stream.len() - 9] {
-            assert!(read_stream(&stream[..cut], |_| Ok(())).is_err());
+            assert!(read_stream(&stream[..cut], Vec::new, |_| Ok(())).is_err());
         }
-        assert!(read_stream(&stream[..], |_| bail!("stop")).is_err());
+        assert!(read_stream(&stream[..], Vec::new, |_| bail!("stop")).is_err());
+    }
+
+    #[test]
+    fn reused_storage_never_emits_stale_or_truncated_bytes() {
+        let init = [atom(b"ftyp", b"isom"), atom(b"moov", &[])].concat();
+        let media = fragment(45000);
+        let mut stream = [&init[..], &media].concat();
+        let mut spare = vec![0xaa; 4096];
+        let start = spare.as_ptr();
+        let mut output = Vec::new();
+        read_stream(
+            &stream[..],
+            || std::mem::take(&mut spare),
+            |data| {
+                output.push(data);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(output[1].as_ptr(), start);
+        assert_eq!(output, [init, media.to_vec()]);
+        stream.pop();
+        assert!(read_stream(&stream[..], || vec![0xaa; 4096], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn contiguous_timestamps_write_once_and_gaps_are_rebased() {
+        let build = |start: u64| {
+            let tfhd = atom(b"tfhd", &words(&[0x20008, 1, 45000]));
+            let tfdt = atom(b"tfdt", &[&[1, 0, 0, 0][..], &start.to_be_bytes()].concat());
+            let trun = atom(b"trun", &words(&[0, 2]));
+            atom(b"moof", &atom(b"traf", &[tfhd, tfdt, trun].concat()))
+        };
+        #[derive(Default)]
+        struct Output(Vec<u8>, usize);
+        impl std::io::Write for Output {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.extend_from_slice(buf);
+                self.1 += 1;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut clock = Timeline::default();
+        let mut output = Output::default();
+        clock.write(&mut output, &build(0)).unwrap();
+        assert_eq!(output.1, 1);
+        clock.write(&mut output, &build(180000)).unwrap();
+        assert_eq!(output.0, [build(0), build(90000)].concat());
+        assert_eq!(clock.seconds(), 2.);
     }
 
     #[test]
@@ -315,6 +385,11 @@ impl Timeline {
                         data.len() == 12 && data[0] == 1,
                         "Expected 64-bit timestamps"
                     );
+                    // An uninterrupted recording normally starts at zero. Leave
+                    // matching timestamps in place for a single contiguous write.
+                    if data[4..] == tick.to_be_bytes() {
+                        continue;
+                    }
                     let start = data.as_ptr() as usize - fragment.as_ptr() as usize + 4;
                     out.write_all(&fragment[pos..start])?;
                     out.write_all(&tick.to_be_bytes())?;
