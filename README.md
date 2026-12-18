@@ -4,11 +4,19 @@
 
 Still is a local screen recorder for Windows. Record a display, window or region to MP4, or press a shortcut to save the last 15 or 30 seconds. Recordings stay on your computer. No account or network connection is required to record.
 
-Built with Rust, GPUI Kit, Windows Graphics Capture and FFmpeg. [Build on Windows](#build-on-windows) · [Shortcuts](#shortcuts) · [Performance](#performance)
+Built with Rust, GPUI Kit, Windows Graphics Capture and FFmpeg. [Install Still](#install-on-windows) · [Shortcuts](#shortcuts) · [Performance](#performance)
+
+## Install on Windows
+
+1. Download **[Still Setup for Windows x64](https://github.com/LokiDollar/Still/releases/latest/download/Still-Setup-x64.exe)** from the latest release.
+2. Run the installer. It downloads and verifies FFmpeg, installs Still for your Windows account and adds a Start menu shortcut.
+3. Open **Still** from the Start menu or launch it from the installer.
+
+Setup needs an internet connection to download and verify FFmpeg. Recording works offline after installation. The installer is unsigned, so Windows may show a SmartScreen prompt. You can find the SHA-256 checksum on the [release page](https://github.com/LokiDollar/Still/releases/latest).
+
+To uninstall, quit Still from the tray and remove it from **Settings → Apps → Installed apps**. Your recordings and preferences stay on your computer.
 
 ## Start recording
-
-If you have a portable build, extract the entire folder and run **still.exe**. Keep **ffmpeg.exe** beside it. The GitHub source ZIP contains source code. To create a runnable build, follow the [build instructions](#build-on-windows).
 
 1. **Choose a source.** Click the display name to select a monitor, a window or a region. Drag across one monitor to select a region. Press Escape to cancel.
 2. **Choose your audio.** Click System audio or Microphone to toggle the default Windows devices. The microphone starts off.
@@ -104,11 +112,13 @@ Copy-Item "$ffmpeg\bin\ffmpeg.exe" target\release
 .\target\release\still.exe
 ```
 
-### Portable package and installation
+### Installer build
 
-Run `./Package.ps1 -FFmpegDirectory $ffmpeg` to create `dist/Still-Windows-x64.zip`. Extract it, then run `./Install.ps1` from the extracted Still folder for a per-user installation. Add `-StartAtLogin` for a tray shortcut that starts with capture off.
+Tagged GitHub releases build `Still-Setup-x64.exe` and `SHA256SUMS.txt` automatically. To build the installer locally, use stable Rust, Inno Setup 7, and cargo-about 0.9, then run `./Build-Installer.ps1 -Compiler "C:\path\to\ISCC.exe"`. The installer downloads the pinned, checksum-verified FFmpeg release during setup.
 
-Preferences are in `%LOCALAPPDATA%\Still\settings.json`. To uninstall, quit Still and remove `%LOCALAPPDATA%\Programs\Still` and its shortcuts from the Start menu and Startup folder. Recordings and preferences are stored separately.
+For a portable developer build, `./Package.ps1 -FFmpegDirectory $ffmpeg` creates `dist/Still-Windows-x64.zip`. The `Install.ps1` script can add a Start menu shortcut for that folder.
+
+Preferences are in `%LOCALAPPDATA%\Still\settings.json`. The installed app and Start menu shortcut are removed from **Settings → Apps → Installed apps**. Recordings and preferences stay in their own folders.
 
 ### Tests
 

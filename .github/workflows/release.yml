@@ -1,0 +1,59 @@
+name: Build Windows installer
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe" -OutFile $installer
+          if ((Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant() -ne "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0") {
+            throw "Inno Setup checksum did not match."
+          }
+          $process = Start-Process $installer -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$env:RUNNER_TEMP\innosetup`"" -Wait -WindowStyle Hidden -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup failed." }
+
+      - name: Install cargo-about
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP\cargo-about.tar.gz"
+          Invoke-WebRequest "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-pc-windows-msvc.tar.gz" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne "9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02") {
+            throw "cargo-about checksum did not match."
+          }
+          tar -xzf $archive -C $env:RUNNER_TEMP
+          "CARGO_ABOUT=$env:RUNNER_TEMP\cargo-about-0.9.3-x86_64-pc-windows-msvc\cargo-about.exe" >> $env:GITHUB_ENV
+
+      - name: Build installer
+        shell: pwsh
+        run: .\Build-Installer.ps1 -Compiler "$env:RUNNER_TEMP\innosetup\ISCC.exe" -CargoAbout "$env:CARGO_ABOUT"
+
+      - name: Create checksum
+        shell: pwsh
+        run: |
+          $installer = "dist\Still-Setup-x64.exe"
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Still-Setup-x64.exe" | Set-Content dist\SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: gh release create "$env:GITHUB_REF_NAME" dist\Still-Setup-x64.exe dist\SHA256SUMS.txt --title "Still $env:GITHUB_REF_NAME" --generate-notes --latest
