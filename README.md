@@ -6,6 +6,8 @@ Still is a local screen recorder for Windows. Record a game, display, window or 
 
 Built with Rust, GPUI Kit, Windows Graphics Capture and FFmpeg. [Install Still](#install-on-windows) · [Shortcuts](#shortcuts) · [Performance](#performance)
 
+[![Watch the one-minute Still showcase. See Game Capture, instant replay, the audio mixer and keyboard shortcuts.](assets/showcase.jpg)](https://lokidollar.github.io/Still/)
+
 ## Install on Windows
 
 1. Download **[Still Setup for Windows x64](https://github.com/LokiDollar/Still/releases/latest/download/Still-Setup-x64.exe)** from the latest release.
