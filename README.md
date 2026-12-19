@@ -34,6 +34,8 @@ Recording works offline. If a check fails, reconnect and try the button again. P
 4. **Save a moment.** Enable Instant replay **before** the event. Check the buffered time next to Still. Click the time beside Instant replay to select a preset or enter a duration. Press **Alt + F8** or click **Save clip**. Both use the current duration. You can change it during capture. Longer durations need time to fill.
 5. **Find your files.** Click the folder icon to open the Still folder inside your Windows Videos directory.
 
+To record Still for a support request, select **Capture source ? Window ? Still**. Screenshots and display recordings also include the Still window and any visible notifications.
+
 **Closing the window leaves capture running in the system tray.** Left-click the tray icon to reopen Still. Pausing a recording leaves replay active if you enabled it. To stop all capture, stop the recording and disable replay, or right-click the tray icon and choose Quit Still.
 
 ### Shortcuts
@@ -79,20 +81,22 @@ Stop recording and disable replay before you change video settings or audio sour
 
 The recorder preserves the source aspect ratio and avoids upscaling. Selecting a quality preset replaces the height, frame rate and bitrate together.
 
-| Preset | Maximum height | Frame rate | Target bitrate | Estimated video per minute |
+| Preset | Maximum height | Frame rate | Bitrate in Still | Target video rate |
 | --- | ---: | ---: | ---: | ---: |
-| Eco | 720p | 30 fps | 5 Mbps | 37.5 MB |
-| Balanced (default) | 1080p | 60 fps | 10 Mbps | 75 MB |
-| High | 1440p | 60 fps | 20 Mbps | 150 MB |
-| Ultra | Native | 60 fps | 50 Mbps | 375 MB |
+| Eco | 720p | 30 fps | 5 Mbps | 625 KB/s |
+| Balanced (default) | 1080p | 60 fps | 10 Mbps | 1,250 KB/s |
+| High | 1440p | 60 fps | 20 Mbps | 2,500 KB/s |
+| Ultra | Native | 60 fps | 50 Mbps | 6,250 KB/s |
 
-These decimal MB estimates exclude audio and container overhead. Actual bitrate varies with scene complexity and encoder. NVENC limits bitrate bursts to keep files and replay memory use more predictable. Start with Eco for desktop tutorials or Balanced for motion. H.264 is the default. HEVC and AV1 require compatible encoders and playback software.
+One KB is 1,000 bytes. Multiply Mbps by 125 to get KB/s. These targets exclude audio and MP4 overhead. Actual bitrate varies with scene complexity and encoder. NVENC limits bitrate bursts to keep files and replay memory use more predictable. Start with Eco for desktop tutorials or Balanced for motion. H.264 is the default. HEVC and AV1 require compatible encoders and playback software.
 
 ## Performance
 
+Video rates use KB/s. The tables show CPU use as a percentage and memory in MiB. The tests did not measure disk throughput.
+
 ### Earlier fullscreen benchmark with audio
 
-The v0.3.0 capture pipeline recorded a moving, fullscreen FFplay pattern and a quiet test tone in the tray. The test used 1080p60, DXGI Desktop Duplication, an RTX 4060, H.264 NVENC, a 100 Mbps target, separate app tracks and a muted microphone. The replay length started at 10 seconds and changed to 6 seconds during recording.
+The v0.3.0 capture pipeline recorded a moving, fullscreen FFplay pattern and a quiet test tone in the tray. The test used 1080p60, DXGI Desktop Duplication, an RTX 4060, H.264 NVENC, a target video rate of 12,500 KB/s, separate app tracks and a muted microphone. The replay length started at 10 seconds and changed to 6 seconds during recording.
 
 | Activity | Elapsed time | Average CPU | Mean working set | Peak sampled working set |
 | --- | ---: | ---: | ---: | ---: |
@@ -122,14 +126,14 @@ The rows overlap. Windows reported very little CPU time during the short simulta
 
 - **One encoder serves both modes.** Replay and manual recording consume the same compressed stream. Turning on recording while replay runs does not start a second video encoder. See the [capture session](src/engine.rs).
 - **The GPU can handle the video pipeline.** The native NVENC paths pass D3D frames to the hardware encoder without an explicit download to system memory. Low-latency encoding disables lookahead and B-frames. Automatic mode probes NVENC, AMD AMF and Intel Quick Sync. The Intel and software paths include a frame download. Software encoding can increase CPU use substantially.
-- **Replay keeps compressed video in RAM.** The [rolling buffer](src/buffer.rs) retains complete MP4 fragments and evicts old ones. Replay alone does not continuously write a video file. At 10 Mbps, 30 seconds of video needs about 36 MiB before audio and overhead.
+- **Replay keeps compressed video in RAM.** The [rolling buffer](src/buffer.rs) retains complete MP4 fragments and evicts old ones. Replay alone does not continuously write a video file. At 1,250 KB/s, 30 seconds of video needs about 36 MiB before audio and overhead.
 - **Saving avoids another encode.** The recorder shares references to buffered fragments, adjusts their timestamps and uses FFmpeg stream copy to finalize the MP4. This avoids another lossy compression pass.
 
-The **128 MiB limit applies only to the rolling buffer**. It excludes the interface, FFmpeg, GPU memory and fragments still in use by saves. Still retains the selected duration plus the fragment that crosses the start time. At 10 Mbps, a 5-second replay needs about 6 MiB of video. At high bitrates the memory cap can shorten clips. At an actual video bitrate of 50 Mbps the cap holds roughly 21 seconds of video. At 100 Mbps it holds roughly 10 seconds before audio and container overhead. Clip boundaries follow keyframes and can differ slightly from the requested duration.
+The **128 MiB limit applies only to the rolling buffer**. It excludes the interface, FFmpeg, GPU memory and fragments still in use by saves. Still retains the selected duration plus the fragment that crosses the start time. At 1,250 KB/s, a 5-second replay needs about 6 MiB of video. At high bitrates the memory cap can shorten clips. At an actual video bitrate of 6,250 KB/s the cap holds roughly 21 seconds of video. At 12,500 KB/s it holds roughly 10 seconds before audio and container overhead. Clip boundaries follow keyframes and can differ slightly from the requested duration.
 
 ### How to interpret the measurements
 
-The original benchmark predates per-app audio and game capture. One local run used Windows 11 build 26100, a Ryzen 7 7700X with 16 logical processors, an RTX 4060 and FFmpeg 9.1. A release-mode harness automated the recorder controls and redirected output to a test folder. It captured a moving FFplay test window at 1280 × 720, 60 fps, H.264 NVENC and 10 Mbps with audio off. The recorder window stayed open. The resulting 15.5-second recording decoded to 930 distinct frames.
+The original benchmark predates per-app audio and game capture. One local run used Windows 11 build 26100, a Ryzen 7 7700X with 16 logical processors, an RTX 4060 and FFmpeg 9.1. A release-mode harness automated the recorder controls and redirected output to a test folder. It captured a moving FFplay test window at 1280 × 720, 60 fps, H.264 NVENC and 1,250 KB/s with audio off. The recorder window stayed open. The resulting 15.5-second recording decoded to 930 distinct frames.
 
 [Raw one-second samples](docs/720p60.csv) include the recorder and its FFmpeg child. They exclude FFplay. Average CPU is the change in their combined CPU seconds divided by elapsed seconds and 16 logical processors, multiplied by 100. Working set is the sum of both processes at each sample and can count shared pages twice. Startup, finalization, GPU load, VRAM, gaming frame rates and live audio were outside the active measurement. Results on other hardware, resolutions and workloads will vary.
 
@@ -141,7 +145,9 @@ ffplay -window_title StillPattern -noborder -f lavfi testsrc2=size=1280x720:rate
 
 ## Build on Windows
 
-Use x64 Windows, [Rust stable with the MSVC toolchain](https://rustup.rs/), Visual Studio C++ Build Tools and the Windows SDK. The tested build used Rust 1.100.1, GPUI Kit 0.7.0 and GPUI 0.3.7.
+Use x64 Windows, [rustup](https://rustup.rs/) with the MSVC host, Visual Studio C++ Build Tools and the Windows SDK. Still uses [Forge v0.2.3](https://github.com/0xtlt/forge/tree/v0.2.3#windows) with Rust 1.100.1. Forge support for Windows x64 is experimental.
+
+The first build downloads Forge into `.tools`, checks its SHA-256 hash and enables the Windows backend for this shell. Release builds fail if Forge cannot compile the target code. Cargo still manages dependencies. MSVC builds the installer plug-in.
 
 1. Download and extract a [Windows FFmpeg build](https://www.gyan.dev/ffmpeg/builds/) with the gfxcapture filter. The tested version was 9.1 essentials.
 2. In PowerShell, set the FFmpeg path below to your extracted directory.
@@ -152,14 +158,16 @@ Set-Location Still
 $ffmpeg = 'C:\tools\ffmpeg-9.1-essentials_build'
 $env:Path = "$ffmpeg\bin;$env:Path"
 ffmpeg -hide_banner -h filter=gfxcapture
-cargo build --release --locked
-Copy-Item "$ffmpeg\bin\ffmpeg.exe" target\release
-.\target\release\still.exe
+rustup show active-toolchain
+.\Build-Still.ps1
+$release = 'target\x86_64-pc-windows-msvc\release'
+Copy-Item "$ffmpeg\bin\ffmpeg.exe" $release
+& "$release\still.exe"
 ```
 
 ### Installer build
 
-To publish an update, bump the version in `Cargo.toml`, refresh `Cargo.lock` and push a matching stable tag such as `v0.3.0`. A push to `main` alone does not distribute an update. The tag workflow checks the version and builds `Still-Setup-x64.exe` and `SHA256SUMS.txt` automatically. To build locally, install the x86 and x64 MSVC build tools and cargo-about 0.9.3. Run `./Build-Installer.ps1` in PowerShell. The script verifies the SHA-256 hashes of NSIS 3.11 and FFmpeg 9.1, builds the installer interface and bundles FFmpeg. To use cached tools, pass `-Compiler` with the path to `makensis.exe` in the full NSIS distribution and `-FFmpegArchive` with the path to the Gyan essentials ZIP.
+To publish an update, bump the version in `Cargo.toml`, refresh `Cargo.lock` and push a matching stable tag such as `v0.5.0`. A push to `main` alone does not distribute an update. The tag workflow checks the version and builds `Still-Setup-x64.exe` and `SHA256SUMS.txt` automatically. To build locally, install the x86 and x64 MSVC build tools and cargo-about 0.9.3. Run `./Build-Installer.ps1` in PowerShell. The script verifies the SHA-256 hashes of NSIS 3.11 and FFmpeg 9.1, builds the installer interface and bundles FFmpeg. To use cached tools, pass `-Compiler` with the path to `makensis.exe` in the full NSIS distribution and `-FFmpegArchive` with the path to the Gyan essentials ZIP.
 
 For a portable developer build, `./Package.ps1 -FFmpegDirectory $ffmpeg` creates `dist/Still-Windows-x64.zip`. The `Install.ps1` script can add a Start menu shortcut for that folder.
 
@@ -168,15 +176,17 @@ Preferences are in `%LOCALAPPDATA%\Still\settings.json`. The installed app and S
 ### Tests
 
 ```powershell
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+. .\Use-Forge.ps1
+forge doctor
+forge fmt --check
+forge clippy --locked --all-targets -- -D warnings
+forge test --locked --release --no-llvm-fallback --target x86_64-pc-windows-msvc
 # Hardware tests require FFmpeg, FFplay and a compatible NVIDIA GPU.
 # The release test downloads and verifies the public installer without running it.
-cargo test --locked -- --include-ignored --test-threads=1
+forge test --locked --release --no-llvm-fallback --target x86_64-pc-windows-msvc -- --include-ignored --test-threads=1
 ```
 
-Run `cargo run -- --break-ui` for the debug-only UI lab. It simulates empty, single, duplicate and large source lists without recording or saving preferences. Add `--zoom`, `--light` or `--worst` to change the initial view.
+Run `forge run -- --break-ui` for the debug-only UI lab. It simulates empty, single, duplicate and large source lists without recording or saving preferences. Add `--zoom`, `--light` or `--worst` to change the initial view.
 
 ## Troubleshooting and limitations
 
