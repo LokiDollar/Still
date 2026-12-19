@@ -1002,7 +1002,6 @@ fn notify(message: String, error: bool, cx: &mut App) {
         ..Default::default()
     };
     if let Ok(handle) = cx.open_window(options, |_, cx| cx.new(|_| Notice(message, error))) {
-        source::exclude_ui();
         cx.spawn(async move |cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(if error {
@@ -1062,11 +1061,6 @@ fn show(view: &Entity<Still>, cx: &mut App) {
         view.clone()
     })
     .expect("Could not open Still");
-    #[cfg(debug_assertions)]
-    if view.read(cx).fixture.is_some() {
-        return;
-    }
-    source::exclude_ui();
 }
 fn main() {
     #[cfg(debug_assertions)]

@@ -44,8 +44,9 @@ pub fn icon(active: bool, replay: bool) -> Icon {
         } else {
             [56, 220, 164, 255]
         };
+        let center = (pixels.width() - 1) as f32 / 2.;
         for (x, y, pixel) in pixels.enumerate_pixels_mut() {
-            let radius = (x as f32 - 15.75).hypot(y as f32 - 15.5);
+            let radius = (x as f32 - center).hypot(y as f32 - center);
             if radius < 5.5 {
                 *pixel = image::Rgba(if radius < 4.5 { color } else { [255; 4] });
             }

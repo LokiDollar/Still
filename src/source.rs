@@ -88,7 +88,6 @@ unsafe extern "system" fn collect_window(hwnd: HWND, data: LPARAM) -> i32 {
         if IsWindowVisible(hwnd) == 0
             || IsIconic(hwnd) != 0
             || GetWindowThreadProcessId(hwnd, &mut pid) == 0
-            || pid == std::process::id()
             || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
             || GetClientRect(hwnd, &mut rect) == 0
             || rect.right < 2
@@ -299,19 +298,4 @@ unsafe fn pick(hwnd: HWND, desktop: RECT, displays: &[Monitor]) -> Option<Source
         }
     }
     None
-}
-pub fn exclude_ui() {
-    unsafe extern "system" fn visit(hwnd: HWND, _: LPARAM) -> i32 {
-        unsafe {
-            let mut pid = 0;
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == std::process::id() && IsWindowVisible(hwnd) != 0 {
-                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-            }
-        }
-        1
-    }
-    unsafe {
-        EnumWindows(Some(visit), 0);
-    }
 }

@@ -18,10 +18,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
+      - name: Set up Rust and Forge
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          . .\Use-Forge.ps1
+          forge doctor
 
       - name: Install cargo-about
         shell: pwsh

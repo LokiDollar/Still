@@ -129,6 +129,8 @@ pub fn games() -> Vec<Source> {
     let _dpi = PhysicalPixels::enter();
     source::windows()
         .into_iter()
+        // Still can record its own UI as a window, but it is not a game.
+        .filter(|window| window.pid != std::process::id())
         .filter_map(|window| {
             let source::Window {
                 hwnd,

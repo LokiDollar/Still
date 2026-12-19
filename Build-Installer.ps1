@@ -42,8 +42,7 @@ try {
     $version = ($metadata.packages | Where-Object name -eq 'still').version
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a numeric Still release version.' }
     if (!$SkipBuild) {
-        cargo build --release --locked --target x86_64-pc-windows-msvc
-        if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+        & .\Build-Still.ps1
     }
 
     New-Item -ItemType Directory -Force dist, .tools | Out-Null
