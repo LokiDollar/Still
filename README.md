@@ -70,25 +70,42 @@ With per-app audio off, separate tracks can contain the system sound and microph
 
 Still uses a fixed landscape window for recording and a portrait window for Settings. The windows adjust to the available screen space. Use the mouse wheel or touchpad to scroll through Settings.
 
-Stop recording and disable replay before you change video settings or audio sources. Select a resolution, frame rate or bitrate below the illustrated source panel. Click a preset to apply it. For a custom value, click the field or press Tab. Enter a whole number and press Enter to save. Press Escape to cancel. To change all three values together, use **Settings → Quality**. Find the encoder and codec under **Settings → Video → Advanced**.
+Stop recording and disable replay before you change video settings or audio sources. Open **Settings → Quality** to choose the encoder, codec, rate control and encoder preset. These settings apply to recordings and replays. Changing the encoder preset keeps your resolution and frame rate. **Restore quality defaults** returns to automatic hardware selection, H.264, Fast, VBR at 10 Mbps and a 0.5-second keyframe interval.
+
+**Output resolution** sets the maximum height of the saved video. Still preserves the source proportions and never upscales. For example, a 2560 × 1440 game records at 1920 × 1080 with **Up to 1080p**. A 1280 × 720 window stays at 1280 × 720. Select **Native** to keep the source size. Still rounds video dimensions down to even numbers.
+
+The home screen has shortcuts for output resolution, frame rate and bitrate or quality level. Select a value or click the field and enter a whole number. Press Enter to save or Escape to cancel.
 
 | Setting | Accepted values |
 | --- | --- |
-| Bitrate | 1–100 Mbps |
+| Target and peak bitrate | 1–100 Mbps |
+| CQP or CRF level | 1–51 |
 | Frame rate | 1–120 fps |
 | Maximum video height | Even numbers from 2 to 4320 pixels, or Native |
 | Replay length | 1–300 seconds |
 
-The recorder preserves the source aspect ratio and avoids upscaling. Selecting a quality preset replaces the height, frame rate and bitrate together.
+#### Choose a rate control mode
 
-| Preset | Maximum height | Frame rate | Bitrate in Still | Target video rate |
-| --- | ---: | ---: | ---: | ---: |
-| Eco | 720p | 30 fps | 5 Mbps | 625 KB/s |
-| Balanced (default) | 1080p | 60 fps | 10 Mbps | 1,250 KB/s |
-| High | 1440p | 60 fps | 20 Mbps | 2,500 KB/s |
-| Ultra | Native | 60 fps | 50 Mbps | 6,250 KB/s |
+- **VBR** varies the bitrate with the scene. Set a target and a higher peak to give fast motion more room. Enter the target as the peak to make them change together. Intel Quick Sync chooses its own peak when both values match.
+- **CBR** aims for a constant bitrate. Use this mode for more predictable file sizes. The actual rate can still vary.
+- **CQP** sets the quantization level. Software AV1 uses **CRF** instead. Lower values retain more detail and can produce much larger files. These modes have no bitrate cap. The same number can give different results across codecs.
 
-One KB is 1,000 bytes. Multiply Mbps by 125 to get KB/s. These targets exclude audio and MP4 overhead. Actual bitrate varies with scene complexity and encoder. NVENC limits bitrate bursts to keep files and replay memory use more predictable. Start with Eco for desktop tutorials or Balanced for motion. H.264 is the default. HEVC and AV1 require compatible encoders and playback software.
+#### Choose an encoder preset
+
+Automatic, AMD, Intel and software encoding offer **Fast**, **Balanced** and **Quality**. Choose **NVIDIA** for NVENC presets **P1** (fastest) through **P7** (most work). **Low latency** disables B-frames and lookahead. **High quality** enables the B-frame control. VBR and CBR also offer multipass and adaptive quantization, plus lookahead with High quality tuning. Extra passes and lookahead use more GPU resources.
+
+For a first 1080p60 gameplay test on NVIDIA, try **H.264**, **CQP 20**, **P5**, **High quality**, **2 B-frames** and **1 s** between keyframes. Check motion and file size on your own system. If the game or recording stutters, try **P3** and **Low latency**. HEVC and AV1 require a compatible encoder and player.
+
+Short keyframe intervals make replay cuts more precise. Longer intervals can improve compression. Still waits for a complete fragment when you save, pause or stop. A 2-second interval can add about 2 seconds of delay. The 128 MiB replay limit can shorten clips at high bitrates.
+
+| Bitrate in Still | Target video rate |
+| ---: | ---: |
+| 5 Mbps | 625 KB/s |
+| 10 Mbps | 1,250 KB/s |
+| 20 Mbps | 2,500 KB/s |
+| 50 Mbps | 6,250 KB/s |
+
+One KB is 1,000 bytes. Multiply Mbps by 125 to get KB/s. These targets exclude audio and MP4 overhead.
 
 ## Performance
 

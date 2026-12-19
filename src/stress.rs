@@ -133,7 +133,6 @@ pub fn run() {
             let view = cx.new(|cx| Still {
                 root_focus: cx.focus_handle(),
                 shape: Default::default(),
-                advanced: false,
                 update: Default::default(),
                 binding: None,
                 mixer: Default::default(),

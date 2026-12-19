@@ -22,6 +22,7 @@ pub struct Config {
     pub fps: u32,
     pub height: u32,
     pub mbps: u32,
+    pub quality: crate::encoding::Quality,
     pub seconds: u32,
     pub codec: usize,
     pub encoder: usize,
@@ -40,6 +41,7 @@ impl Default for Config {
             fps: 60,
             height: 1080,
             mbps: 10,
+            quality: Default::default(),
             seconds: 30,
             codec: 0,
             encoder: 0,
@@ -78,7 +80,7 @@ fn prefs() -> PathBuf {
 }
 impl Config {
     pub fn load() -> Self {
-        let c: Self = fs::read(prefs())
+        let mut c: Self = fs::read(prefs())
             .ok()
             .and_then(|v| serde_json::from_slice(&v).ok())
             .unwrap_or_default();
@@ -92,6 +94,7 @@ impl Config {
         {
             return Self::default();
         }
+        c.quality.normalize(c.mbps);
         c
     }
     pub fn save(&self) -> Result<()> {
@@ -104,7 +107,7 @@ impl Config {
         fs::write(p, serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
-    fn dimensions(&self, s: &Source) -> (u32, u32) {
+    pub fn dimensions(&self, s: &Source) -> (u32, u32) {
         let h = if self.height == 0 {
             s.height
         } else {
@@ -132,7 +135,7 @@ fn ff() -> Command {
 fn encoder(c: &Config) -> Result<String> {
     let codec = ["h264", "hevc", "av1"][c.codec];
     if c.encoder == 4 {
-        return Ok(["libx264", "libx265", "libsvtav1"][c.codec].into());
+        return Ok(["libx264", "libx265", "libaom-av1"][c.codec].into());
     }
     for i in 1..=3 {
         let name = format!("{codec}_{}", ["", "nvenc", "amf", "qsv"][i]);
@@ -199,40 +202,8 @@ fn capture(
     if synthetic {
         cmd.args(["-t", "34"]);
     }
-    if enc.ends_with("_nvenc") {
-        // A live capture should release its D3D surfaces as soon as they are
-        // encoded. Avoid the quality preset's render-ahead and output delay.
-        cmd.args([
-            "-preset",
-            "p3",
-            "-tune",
-            "ll",
-            "-rc-lookahead",
-            "0",
-            "-zerolatency",
-            "1",
-            "-delay",
-            "0",
-        ]);
-    }
-    let bitrate = format!("{}M", c.mbps);
-    if enc.ends_with("_nvenc") {
-        // Bound bitrate bursts from complex scenes and replay keyframes.
-        // Otherwise the nominal bitrate can be exceeded even across a clip.
-        cmd.args(["-maxrate", &bitrate, "-bufsize", &bitrate]);
-    }
-    if c.encoder == 4 {
-        cmd.args(["-preset", if c.codec == 2 { "10" } else { "ultrafast" }]);
-    }
+    c.encoding_args(&mut cmd, &enc, rate);
     cmd.args([
-        "-c:v",
-        &enc,
-        "-b:v",
-        &bitrate,
-        "-g",
-        &(rate / 2).max(1).to_string(),
-        "-bf",
-        "0",
         "-r",
         &rate.to_string(),
         "-fps_mode",
@@ -380,6 +351,7 @@ struct Session {
     game_display: Option<Source>,
     retry: Option<(Config, Source)>,
     last_fragment: std::time::Instant,
+    fragment_wait: std::time::Duration,
     game: bool,
     init: Option<Data>,
     ring: Ring,
@@ -442,6 +414,9 @@ impl Session {
             let _ = tx.send(Err(error));
         }));
         let seconds = c.seconds;
+        let fragment_wait = std::time::Duration::from_millis(
+            u64::from(c.quality.keyframe_ms.max(1000 / c.fps)) + 150,
+        );
         let game = game::is_game(&s);
         let mut ses = Self {
             process,
@@ -450,6 +425,7 @@ impl Session {
             game_display: display.then(|| s.clone()),
             retry: (game && backend == game::Backend::Auto).then_some((c, s)),
             last_fragment: std::time::Instant::now(),
+            fragment_wait,
             game,
             init: None,
             ring: Ring::new(seconds),
@@ -539,7 +515,7 @@ impl Session {
         } else if v.capacity() <= 8 * 1024 * 1024
             && let Ok(bytes) = Arc::try_unwrap(v)
         {
-            // Reuse one ordinary half-second fragment. Never block the writer
+            // Reuse one ordinary fragment. Never block the writer
             // or retain exceptional bitrate spikes and saved replay snapshots.
             let _ = self.recycle.try_send(bytes);
         }
@@ -637,15 +613,29 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                 anyhow::bail!("Game lost fullscreen focus. Capture stopped.");
             }
             // Include the fragment in flight when a save or stop key is pressed.
-            if (matches!(cmd, Some(Action::Clip))
+            if matches!(cmd, Some(Action::Clip))
                 || (s.state.recording
                     && !s.state.paused
-                    && matches!(cmd, Some(Action::Record | Action::Pause | Action::Quit))))
-                && let Ok(fragment) = s.rx.recv_timeout(std::time::Duration::from_millis(650))
+                    && matches!(cmd, Some(Action::Record | Action::Pause | Action::Quit)))
             {
-                fatal = true;
-                s.chunk(fragment?)?;
-                fatal = false;
+                // The first message can be the MP4 header. Wait for a complete GOP.
+                let mut deadline = std::time::Instant::now() + s.fragment_wait;
+                // Starting an encoder and filling its lookahead queue takes
+                // extra time before the first keyframe reaches the muxer.
+                if s.init.is_none() {
+                    deadline += std::time::Duration::from_secs(1);
+                }
+                while let Ok(fragment) =
+                    s.rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                {
+                    let media = s.init.is_some();
+                    fatal = true;
+                    s.chunk(fragment?)?;
+                    fatal = false;
+                    if media {
+                        break;
+                    }
+                }
             }
             match cmd {
                 Some(Action::Replay(on)) => {
@@ -813,11 +803,21 @@ mod tests {
             mbps: 17,
             seconds: 47,
             height: 1018,
+            quality: crate::encoding::Quality {
+                rate: crate::encoding::RateControl::Cqp,
+                qp: 18,
+                keyframe_ms: 2000,
+                nv_preset: 5,
+                b_frames: 2,
+                high_quality: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         config.save()?;
         let loaded = Config::load();
         fs::remove_file(path)?;
+        assert_eq!(loaded.quality, config.quality);
         assert_eq!(
             (loaded.fps, loaded.mbps, loaded.seconds, loaded.height),
             (59, 17, 47, 1018)
@@ -841,11 +841,42 @@ mod tests {
     #[test]
     #[ignore = "requires FFmpeg, NVENC, and an NVIDIA GPU"]
     fn encode_replay_and_decode() -> Result<()> {
-        let c = Config {
+        check_replay(Config {
             fps: 30,
             mbps: 3,
             ..Default::default()
-        };
+        })
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg and NVIDIA NVENC"]
+    fn high_quality_replay_and_pause() -> Result<()> {
+        use crate::encoding::{Quality, RateControl};
+        for rate in [RateControl::Vbr, RateControl::Cbr, RateControl::Cqp] {
+            check_replay(Config {
+                encoder: 1,
+                fps: 30,
+                mbps: 3,
+                quality: Quality {
+                    rate,
+                    peak_mbps: 5,
+                    nv_preset: 5,
+                    keyframe_ms: 2000,
+                    high_quality: true,
+                    b_frames: 2,
+                    multipass: 1,
+                    lookahead: true,
+                    spatial_aq: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })?;
+        }
+        Ok(())
+    }
+
+    fn check_replay(c: Config) -> Result<()> {
+        let interval = c.quality.keyframe_ms as f64 / 1000.;
         let s = Source {
             width: 640,
             height: 360,
@@ -879,7 +910,7 @@ mod tests {
             Ok(())
         })?;
         ensure!(
-            (29.99..30.6).contains(&ring.duration()),
+            (29.99..30.01 + interval).contains(&ring.duration()),
             "Ring duration {}",
             ring.duration()
         );
@@ -893,11 +924,16 @@ mod tests {
                     .enumerate()
                     .filter_map(|(i, v)| (!(2..6).contains(&i)).then_some(v))
                     .collect(),
-                32.,
+                34. - 4. * interval,
             ),
         ] {
-            let path =
-                std::env::temp_dir().join(format!("still-{}-{name}.partial", std::process::id()));
+            let path = std::env::temp_dir().join(format!(
+                "still-{}-{}-{}-{}-{name}.partial",
+                std::process::id(),
+                c.encoder,
+                c.codec,
+                c.quality_label()
+            ));
             let mut file = File::create_new(&path)?;
             file.write_all(&init)?;
             let mut timeline = buffer::Timeline::default();
@@ -906,7 +942,14 @@ mod tests {
             }
             drop(file);
             ensure!(
-                (timeline.seconds() - expected).abs() < 0.1,
+                (expected - 0.1
+                    ..expected
+                        + if name == "pause" {
+                            0.1
+                        } else {
+                            interval + 0.01
+                        })
+                    .contains(&timeline.seconds()),
                 "{}: {}",
                 name,
                 timeline.seconds()
@@ -933,19 +976,37 @@ mod tests {
 #[test]
 #[ignore = "requires FFplay and hardware encoder"]
 fn windows_capture_moving_fixture() -> Result<()> {
-    moving_capture(false, 10)
+    moving_capture(false, 10, Default::default())
 }
 
 #[cfg(test)]
 #[test]
 #[ignore = "requires FFplay and NVIDIA NVENC"]
 fn game_capture_high_bitrate_moving_fixture() -> Result<()> {
-    moving_capture(true, 100)
+    moving_capture(true, 100, Default::default())
 }
 
 #[cfg(test)]
-fn moving_capture(game_source: bool, mbps: u32) -> Result<()> {
-    let title = format!("Still fixture {}", std::process::id());
+#[test]
+#[ignore = "requires FFplay and NVIDIA NVENC"]
+fn game_capture_high_quality_moving_fixture() -> Result<()> {
+    moving_capture(
+        true,
+        10,
+        crate::encoding::Quality {
+            rate: crate::encoding::RateControl::Cqp,
+            high_quality: true,
+            nv_preset: 5,
+            keyframe_ms: 2000,
+            b_frames: 2,
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(test)]
+fn moving_capture(game_source: bool, mbps: u32, quality: crate::encoding::Quality) -> Result<()> {
+    let title = format!("Still fixture {}-{game_source}-{mbps}", std::process::id());
     let mut player = Command::new("ffplay.exe");
     if game_source {
         player.arg("-fs");
@@ -982,6 +1043,7 @@ fn moving_capture(game_source: bool, mbps: u32) -> Result<()> {
         let config = Config {
             fps: if game_source { 60 } else { 30 },
             mbps,
+            quality,
             encoder: usize::from(game_source),
             system: false,
             mic: false,
@@ -994,7 +1056,7 @@ fn moving_capture(game_source: bool, mbps: u32) -> Result<()> {
             game::Backend::Auto,
             &async_channel::unbounded().0,
         )?;
-        for _ in 0..if game_source { 13 } else { 5 } {
+        while session.ring.duration() < if game_source { 6. } else { 2. } {
             let blob = session
                 .rx
                 .recv_timeout(std::time::Duration::from_secs(4))??;

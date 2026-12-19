@@ -2,6 +2,7 @@
 mod audio;
 mod buffer;
 mod desktop;
+mod encoding;
 mod engine;
 mod game;
 mod home;
@@ -11,6 +12,7 @@ mod manual;
 mod mixer;
 mod picker;
 mod process_audio;
+mod quality;
 mod shortcuts;
 mod source;
 #[cfg(debug_assertions)]
@@ -46,7 +48,6 @@ enum Page {
 struct Still {
     root_focus: FocusHandle,
     shape: layout::Shape,
-    advanced: bool,
     update: update::Phase,
     binding: Option<usize>,
     mixer: mixer::Panel,
@@ -303,7 +304,6 @@ impl Still {
         cx: &mut Context<Self>,
     ) -> Button {
         let current = match name {
-            "Bitrate" => format!("{} Mbps", self.c.mbps),
             "Resolution" if self.c.height == 0 => "Native".into(),
             "Resolution" => format!("{}p", self.c.height),
             "Frame rate" => format!("{} fps", self.c.fps),
@@ -311,22 +311,20 @@ impl Still {
             "Encoder" => engine::ENCODERS[self.c.encoder].into(),
             "Codec" => engine::CODECS[self.c.codec].into(),
             "Appearance" => if self.c.light { "Light" } else { "Dark" }.into(),
-            "Quality" => choices(name, &self.c)
-                .into_iter()
-                .find(|e| e.1)
-                .map(|e| e.0)
-                .unwrap_or_else(|| "Custom".into()),
+            "Quality" if self.c.quality.rate == encoding::RateControl::Cqp => self.c.rate_summary(),
+            "Quality" => format!("{} · {}", self.c.quality_label(), self.c.rate_summary()),
             _ => String::new(),
         };
         let disabled = (self.state.active || self.pending)
             && matches!(page, Page::Options(_))
             && !matches!(name, "Appearance" | "Replay length");
+        let label = setting_title(name);
         let stacked = dense && !current.is_empty();
         Button::new(name)
             .ghost()
             .when_else(stacked, |b| b.h_16(), |b| b.h_9())
             .disabled(disabled)
-            .accessibility_label(format!("{name} {current}"))
+            .accessibility_label(format!("{label} {current}"))
             .child(
                 row()
                     .w_full()
@@ -344,7 +342,6 @@ impl Still {
                                     "Replay length" => I::RotateCcw,
                                     "Resolution" => I::Monitor,
                                     "Frame rate" => I::Gauge,
-                                    "Bitrate" => I::ChartNoAxesColumn,
                                     "Appearance" => I::Palette,
                                     "Encoder" => I::Cpu,
                                     "Quality" => I::SlidersHorizontal,
@@ -353,7 +350,7 @@ impl Still {
                                 .small()
                                 .text_color(cx.theme().muted_foreground),
                             )
-                            .child(name),
+                            .child(label),
                     )
                     .child(
                         div()
@@ -383,34 +380,8 @@ impl Still {
             .child(self.setting_row("Keyboard shortcuts", Page::Shortcuts, dense, cx))
             .child(self.preference("Show cursor", self.c.cursor, keyboard, cx))
             .child(section("Video", cx));
-        for name in ["Quality", "Resolution", "Frame rate", "Bitrate"] {
+        for name in ["Quality", "Resolution", "Frame rate"] {
             body = body.child(self.setting_row(name, Page::Options(name), dense, cx));
-        }
-        body = body.child(
-            Button::new("encoding")
-                .ghost()
-                .h_9()
-                .accessibility_label("Advanced video settings")
-                .child(
-                    row().w_full().text_sm().child("Advanced").child(
-                        Icon::new(if self.advanced {
-                            I::ChevronDown
-                        } else {
-                            I::ChevronRight
-                        })
-                        .small()
-                        .text_color(cx.theme().muted_foreground),
-                    ),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.advanced = !this.advanced;
-                    cx.notify()
-                })),
-        );
-        if self.advanced {
-            for name in ["Encoder", "Codec"] {
-                body = body.child(self.setting_row(name, Page::Options(name), dense, cx));
-            }
         }
         if self.state.active || self.pending {
             body = body.child(
@@ -520,7 +491,8 @@ impl Still {
                     })),
             )
     }
-    fn apply_settings(&mut self, next: Config) -> bool {
+    fn apply_settings(&mut self, mut next: Config) -> bool {
+        next.quality.normalize(next.mbps);
         if next.save().is_err() {
             self.note("Cannot save preferences", true);
             return false;
@@ -534,12 +506,11 @@ impl Still {
     }
     fn options(&self, name: &'static str, cx: &mut Context<Self>) -> Div {
         let mut view = stack().gap_1();
-        if matches!(
-            name,
-            "Bitrate" | "Resolution" | "Frame rate" | "Replay length"
-        ) {
+        if name == "Resolution" {
+            view = view.child(self.output_summary(cx));
+        }
+        if matches!(name, "Resolution" | "Frame rate" | "Replay length") {
             let current = match name {
-                "Bitrate" => format!("{} Mbps", self.c.mbps),
                 "Frame rate" => format!("{} fps", self.c.fps),
                 "Resolution" if self.c.height == 0 => "Native".to_owned(),
                 "Resolution" => format!("{}p", self.c.height),
@@ -555,19 +526,6 @@ impl Still {
             );
         }
         for (i, (label, checked, value)) in choices(name, &self.c).into_iter().enumerate() {
-            let label = if name == "Quality" {
-                let size = if value.height == 0 {
-                    "Native".to_owned()
-                } else {
-                    format!("{}p", value.height)
-                };
-                format!(
-                    "{label}   ·   {size}, {} fps, {} Mbps",
-                    value.fps, value.mbps
-                )
-            } else {
-                label
-            };
             view = view.child(
                 Button::new(("option", i))
                     .ghost()
@@ -592,7 +550,9 @@ impl Still {
                         if name == "Appearance" {
                             theme(this.c.light, cx);
                         }
-                        this.page = if this.from_home {
+                        this.page = if matches!(name, "Encoder" | "Codec") {
+                            Page::Options("Quality")
+                        } else if this.from_home {
                             Page::Home
                         } else {
                             Page::Settings
@@ -600,9 +560,6 @@ impl Still {
                         cx.notify()
                     })),
             );
-        }
-        if name == "Bitrate" {
-            view=view.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Higher bitrates use more memory and disk space. Choose Manual to enter 1–100 Mbps."));
         }
         if name == "Encoder" {
             view = view.child(
@@ -651,12 +608,6 @@ fn choices(name: &str, c: &Config) -> Vec<(String, bool, Config)> {
                 [15, 24, 25, 30, 48, 50, 60, 90, 120].map(|n| (n, format!("{n} fps")))
             );
         }
-        "Bitrate" => {
-            options!(
-                mbps,
-                [3, 5, 8, 10, 15, 20, 25, 30, 35, 50, 75, 100].map(|n| (n, format!("{n} Mbps")))
-            );
-        }
         "Replay length" => {
             options!(
                 seconds,
@@ -669,28 +620,16 @@ fn choices(name: &str, c: &Config) -> Vec<(String, bool, Config)> {
         "Encoder" => {
             options!(encoder, engine::ENCODERS.into_iter().enumerate());
         }
-        "Quality" => {
-            for (label, height, fps, mbps) in [
-                ("Eco", 720, 30, 5),
-                ("Balanced", 1080, 60, 10),
-                ("High", 1440, 60, 20),
-                ("Ultra", 0, 60, 50),
-            ] {
-                list.push((
-                    label.into(),
-                    (c.height, c.fps, c.mbps) == (height, fps, mbps),
-                    Config {
-                        height,
-                        fps,
-                        mbps,
-                        ..c.clone()
-                    },
-                ));
-            }
-        }
         _ => {}
     }
     list
+}
+fn setting_title(name: &'static str) -> &'static str {
+    if name == "Resolution" {
+        "Output resolution"
+    } else {
+        name
+    }
 }
 fn short(s: &str, n: usize) -> String {
     if s.chars().count() > n {
@@ -743,7 +682,13 @@ impl Render for Still {
                 .items_center()
                 .gap_2()
                 .child(self.nav(
-                    if let Page::Manual(name) = self.page {
+                    if matches!(
+                        self.page,
+                        Page::Options("Encoder" | "Codec")
+                            | Page::Manual("Quality level" | "Target bitrate" | "Peak bitrate")
+                    ) {
+                        Page::Options("Quality")
+                    } else if let Page::Manual(name) = self.page {
                         Page::Options(name)
                     } else if matches!(self.page, Page::Games | Page::Displays | Page::Windows) {
                         Page::Sources
@@ -774,8 +719,7 @@ impl Render for Still {
                             Page::Windows => "Choose a window",
                             Page::Mixer => "Audio mixer",
                             Page::Shortcuts => "Keyboard shortcuts",
-                            Page::Options(name) => name,
-                            Page::Manual(name) => name,
+                            Page::Options(name) | Page::Manual(name) => setting_title(name),
                             Page::Discard => "Discard recording?",
                             _ => "Settings",
                         }),
@@ -811,6 +755,7 @@ impl Render for Still {
             match if overlay { Page::Home } else { self.page } {
                 Page::Home => self.home(width, keyboard, cx),
                 Page::Settings => self.settings(dense, keyboard, cx),
+                Page::Options("Quality") => self.quality_page(dense, keyboard, cx),
                 Page::Options(name) => self.options(name, cx),
                 Page::Manual(name) => self.manual(name, cx),
                 Page::Shortcuts => self.shortcuts(cx),
@@ -842,9 +787,13 @@ impl Render for Still {
                     ),
             };
         let content = div().flex_1().min_h_0().child(body).child(div().h_4());
-        let scroll = if self.page == Page::Settings {
+        let scroll = if matches!(self.page, Page::Settings | Page::Options("Quality")) {
             content
-                .id("preferences")
+                .id(if self.page == Page::Settings {
+                    "preferences"
+                } else {
+                    "quality"
+                })
                 .overflow_y_scroll()
                 .into_any_element()
         } else {
@@ -1118,7 +1067,6 @@ fn main() {
             let view = cx.new(|cx| Still {
                 root_focus: cx.focus_handle(),
                 shape: Default::default(),
-                advanced: false,
                 update: update::startup(events.clone()),
                 binding: None,
                 mixer: Default::default(),

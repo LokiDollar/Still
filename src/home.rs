@@ -65,7 +65,7 @@ impl Still {
             .ghost()
             .h_8()
             .when(!replay, |b| b.flex_1())
-            .accessibility_label(format!("{name} {value}"))
+            .accessibility_label(format!("{} {value}", setting_title(name)))
             .child(
                 div()
                     .flex()
@@ -337,7 +337,15 @@ impl Still {
                     .when(width >= 24., |v| v.child(divider(cx)))
                     .child(self.quick("Frame rate", format!("{} fps", self.c.fps), cx))
                     .when(width >= 24., |v| v.child(divider(cx)))
-                    .child(self.quick("Bitrate", format!("{} Mbps", self.c.mbps), cx)),
+                    .child(self.quick(
+                        if self.c.quality.rate == encoding::RateControl::Cqp {
+                            "Quality level"
+                        } else {
+                            "Bitrate"
+                        },
+                        self.c.rate_summary(),
+                        cx,
+                    )),
             )
     }
     fn action_label(&self, idx: usize, icon: I, label: &'static str, hint: bool) -> Div {

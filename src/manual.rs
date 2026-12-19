@@ -10,7 +10,19 @@ struct NumericSetting {
 
 fn setting(name: &str) -> NumericSetting {
     match name {
-        "Bitrate" => NumericSetting {
+        "Quality level" => NumericSetting {
+            field: |c| &mut c.quality.qp,
+            max: 51,
+            even: false,
+            hint: "Enter 1 to 51. Lower values keep more detail and use more space.",
+        },
+        "Peak bitrate" => NumericSetting {
+            field: |c| &mut c.quality.peak_mbps,
+            max: 100,
+            even: false,
+            hint: "Enter the target bitrate or higher, up to 100 Mbps.",
+        },
+        "Bitrate" | "Target bitrate" => NumericSetting {
             field: |c| &mut c.mbps,
             max: 100,
             even: false,
@@ -54,7 +66,9 @@ impl Still {
         match name {
             "Resolution" => self.c.height,
             "Frame rate" => self.c.fps,
-            "Bitrate" => self.c.mbps,
+            "Bitrate" | "Target bitrate" => self.c.mbps,
+            "Quality level" => self.c.quality.qp,
+            "Peak bitrate" => self.c.peak_mbps(),
             "Replay length" => self.c.seconds,
             _ => unreachable!(),
         }
@@ -78,6 +92,7 @@ impl Still {
                 let values: &[u32] = match name {
                     "Resolution" => &[0, 720, 1080, 1440, 2160],
                     "Frame rate" => &[24, 30, 60, 90, 120],
+                    "Quality level" => &[14, 16, 18, 20, 22, 24, 28],
                     "Bitrate" => &[10, 20, 25, 35, 50, 100],
                     "Replay length" => &[5, 10, 15, 30, 60, 120],
                     _ => unreachable!(),
@@ -108,10 +123,11 @@ impl Still {
                     );
                 }
                 (
-                    name,
+                    setting_title(name),
                     stack()
                         .p_1()
                         .gap_3()
+                        .when(name == "Resolution", |v| v.child(self.output_summary(cx)))
                         .child(choices)
                         .child(self.manual(name, cx)),
                 )
@@ -142,6 +158,10 @@ impl Still {
                     .max_w_full()
                     .h(px(if self.page == Page::Sources {
                         350.
+                    } else if self.page == Page::Manual("Resolution") {
+                        298.
+                    } else if self.page == Page::Manual("Quality level") {
+                        250.
                     } else {
                         224.
                     }))
@@ -221,10 +241,21 @@ impl Still {
         self.root_focus.focus(window, cx);
         self.page = if self.from_home {
             Page::Home
+        } else if matches!(
+            self.page,
+            Page::Manual("Target bitrate" | "Peak bitrate" | "Quality level")
+        ) {
+            Page::Options("Quality")
         } else {
             Page::Settings
         };
         cx.notify();
+    }
+
+    fn manual_value(&self, name: &str, value: &str) -> Option<u32> {
+        setting(name)
+            .parse(value)
+            .filter(|&n| name != "Peak bitrate" || n >= self.c.mbps)
     }
 
     fn submit_manual(&mut self, name: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,7 +265,7 @@ impl Still {
         }
         let Some(editor) = &self.editor else { return };
         let spec = setting(name);
-        let Some(value) = spec.parse(&editor.read(cx).value()) else {
+        let Some(value) = self.manual_value(name, &editor.read(cx).value()) else {
             editor.update(cx, |input, cx| {
                 input.focus(window, cx);
                 input.select_all(window, cx);
@@ -254,7 +285,7 @@ impl Still {
     pub(super) fn manual(&self, name: &'static str, cx: &mut Context<Self>) -> Div {
         let editor = self.editor.as_ref().expect("manual editor opened");
         let spec = setting(name);
-        let invalid = spec.parse(&editor.read(cx).value()).is_none();
+        let invalid = self.manual_value(name, &editor.read(cx).value()).is_none();
         stack()
             // Place the keyboard starting point just before the input in tab order.
             .track_focus(&self.root_focus)
@@ -285,7 +316,18 @@ impl Still {
                     } else {
                         cx.theme().muted_foreground
                     })
-                    .child(spec.hint),
+                    .child(if name == "Peak bitrate" && !invalid {
+                        let target = self.c.mbps;
+                        if target == 100 {
+                            "To set a lower peak, first lower the target bitrate.".to_owned()
+                        } else if self.c.encoder == 3 {
+                            format!("Enter {target} to 100 Mbps. Use {target} for an automatic peak on Intel.")
+                        } else {
+                            format!("Enter {target} to 100 Mbps. Use {target} to follow the target bitrate.")
+                        }
+                    } else {
+                        spec.hint.to_owned()
+                    }),
             )
             .child(
                 row()
@@ -322,6 +364,9 @@ mod tests {
     fn numeric_limits_are_inclusive() {
         for (name, min, max) in [
             ("Bitrate", 1, 100),
+            ("Target bitrate", 1, 100),
+            ("Peak bitrate", 1, 100),
+            ("Quality level", 1, 51),
             ("Frame rate", 1, 120),
             ("Replay length", 1, 300),
             ("Resolution", 2, 4320),
