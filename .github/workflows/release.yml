@@ -1,6 +1,8 @@
 name: Build Windows installer
 
 on:
+  # A manual run checks the full installer build without publishing a release.
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -12,7 +14,9 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -34,7 +38,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if ($env:GITHUB_REF_NAME -ne "v$version") {
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -ne "v$version") {
             throw "Release tag does not match Cargo.toml."
           }
           .\Build-Installer.ps1 -CargoAbout "$env:CARGO_ABOUT"
@@ -47,6 +51,7 @@ jobs:
           "$hash  Still-Setup-x64.exe" | Set-Content dist\SHA256SUMS.txt -Encoding ascii
 
       - name: Publish GitHub release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh

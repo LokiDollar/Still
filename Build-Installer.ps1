@@ -6,16 +6,31 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-function Get-VerifiedArchive($Url, $Path, $Sha256) {
-    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) {
-        Write-Host "Downloading $Url"
-        Invoke-WebRequest -Uri $Url -OutFile "$Path.part" -UseBasicParsing
-        if ((Get-FileHash -LiteralPath "$Path.part" -Algorithm SHA256).Hash -ne $Sha256) {
-            throw "Checksum mismatch for $Url"
+function Get-VerifiedArchive([string[]]$Urls, $Path, $Sha256) {
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) {
+            throw "Checksum mismatch for $Path. Remove the stale file and retry."
         }
-        Move-Item -LiteralPath "$Path.part" -Destination $Path
-    } elseif ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Sha256) {
-        throw "Checksum mismatch for $Path. Remove the stale file and retry."
+        return
+    }
+    foreach ($url in $Urls) {
+        try {
+            Write-Host "Downloading $url"
+            Invoke-WebRequest -Uri $url -OutFile "$Path.part" -UseBasicParsing
+            $actual = (Get-FileHash -LiteralPath "$Path.part" -Algorithm SHA256).Hash
+            if ($actual -ne $Sha256) {
+                throw "Checksum mismatch for $url (received $actual)."
+            }
+            Move-Item -LiteralPath "$Path.part" -Destination $Path
+            return
+        } catch {
+            if ($url -eq $Urls[-1]) { throw }
+            Write-Warning "$($_.Exception.Message) Trying another mirror."
+        } finally {
+            if (Test-Path -LiteralPath "$Path.part" -PathType Leaf) {
+                Remove-Item -LiteralPath "$Path.part"
+            }
+        }
     }
 }
 
@@ -36,7 +51,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not generate dependency notices.' }
 
     if (!$Compiler) {
-        Get-VerifiedArchive 'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip' '.tools\nsis-3.11.zip' 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1'
+        $nsisUrls = @(
+            'https://distfiles.macports.org/nsis/nsis-3.11.zip'
+            'https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip'
+        )
+        Get-VerifiedArchive $nsisUrls '.tools\nsis-3.11.zip' 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1'
         Expand-Archive -LiteralPath .tools\nsis-3.11.zip -DestinationPath .tools -Force
         $Compiler = '.tools\nsis-3.11\makensis.exe'
     }
