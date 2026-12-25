@@ -2,6 +2,7 @@
 mod audio;
 mod buffer;
 mod desktop;
+mod dxgi;
 mod encoding;
 mod engine;
 mod game;
@@ -1054,12 +1055,7 @@ fn main() {
             let send = events.clone();
             std::thread::spawn(move || engine::worker(commands, send));
             let list = source::sources();
-            let source = list
-                .iter()
-                .find(|s| s.label == c.monitor && s.filter.starts_with("hmonitor"))
-                .or(list.first())
-                .cloned()
-                .unwrap_or_else(source::missing);
+            let source = source::saved_display(&list, &c.monitor);
             let desktop = desktop::setup(events.clone(), &c.shortcuts).ok();
             if desktop.is_none() {
                 cx.set_quit_mode(QuitMode::LastWindowClosed);

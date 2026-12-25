@@ -171,8 +171,8 @@ impl Still {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.state.active && !this.pending {
                             this.source = s.clone();
-                            if s.filter.starts_with("hmonitor") {
-                                this.c.monitor = s.label.clone();
+                            if let Some(id) = &s.display_id {
+                                this.c.monitor = id.clone();
                                 let _ = this.c.save();
                             }
                         }

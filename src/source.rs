@@ -14,10 +14,19 @@ use windows_sys::{
 
 #[derive(Clone, Debug)]
 pub struct Source {
+    // Only whole displays can fall back to desktop duplication.
+    pub display_id: Option<String>,
     pub label: String,
     pub width: u32,
     pub height: u32,
     pub filter: String,
+}
+
+impl Source {
+    pub fn display_handle(&self) -> Option<usize> {
+        self.display_id.as_ref()?;
+        self.filter.strip_prefix("hmonitor=")?.parse().ok()
+    }
 }
 
 // gfxcapture expects physical pixels even on mixed-DPI desktops.
@@ -104,6 +113,7 @@ unsafe extern "system" fn collect_window(hwnd: HWND, data: LPARAM) -> i32 {
                     hwnd,
                     pid,
                     source: Source {
+                        display_id: None,
                         label: title.trim().to_owned(),
                         width: rect.right as u32,
                         height: rect.bottom as u32,
@@ -126,13 +136,43 @@ pub(crate) fn windows() -> Vec<Window> {
 
 pub fn missing() -> Source {
     Source {
+        display_id: None,
         label: "Choose a source".into(),
         width: 0,
         height: 0,
         filter: String::new(),
     }
 }
-pub fn sources() -> Vec<Source> {
+fn display_id(handle: HMONITOR) -> Option<String> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut device = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetMonitorInfoW(handle, &mut info.monitorInfo) == 0 {
+            return None;
+        }
+        // The interface path survives changes to monitor order, DPI and rotation.
+        let path = if EnumDisplayDevicesW(
+            info.szDevice.as_ptr(),
+            0,
+            &mut device,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        ) != 0
+            && device.DeviceID[0] != 0
+        {
+            &device.DeviceID[..]
+        } else {
+            &info.szDevice[..]
+        };
+        let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+        Some(String::from_utf16_lossy(&path[..len]))
+    }
+}
+
+pub fn displays() -> Vec<Source> {
     let _dpi = PhysicalPixels::enter();
     let mut list = Vec::new();
     for (index, monitor) in monitors().into_iter().enumerate() {
@@ -140,12 +180,59 @@ pub fn sources() -> Vec<Source> {
         let width = (r.right - r.left) as u32;
         let height = (r.bottom - r.top) as u32;
         list.push(Source {
+            display_id: display_id(monitor.handle),
             label: format!("Display {} · {width} × {height}", index + 1),
             width,
             height,
             filter: format!("hmonitor={}", monitor.handle as usize),
         });
     }
+    list
+}
+
+pub fn saved_display(list: &[Source], saved: &str) -> Source {
+    // Versions through 0.6.0 stored the label. Do not silently switch a
+    // missing saved display to a different monitor or an unrelated window.
+    list.iter()
+        .find(|s| {
+            s.display_id
+                .as_ref()
+                .is_some_and(|id| saved.is_empty() || id == saved || s.label == saved)
+        })
+        .cloned()
+        .unwrap_or_else(missing)
+}
+
+#[cfg(test)]
+#[test]
+fn restore_display_after_reorder_or_rotation() {
+    let display = |id: &str, label: &str, handle: usize| Source {
+        display_id: Some(id.into()),
+        label: label.into(),
+        width: 1080,
+        height: 1920,
+        filter: format!("hmonitor={handle}"),
+    };
+    let displays = [
+        display("Dell", "Display 1", 7),
+        display("Acer", "Display 2", 5),
+    ];
+    assert_eq!(saved_display(&displays, "").display_handle(), Some(7));
+    assert_eq!(
+        saved_display(&displays, "Display 2").display_handle(),
+        Some(5)
+    );
+    let reordered = [
+        display("Acer", "Display 1", 9),
+        display("Dell", "Display 2", 10),
+    ];
+    assert_eq!(saved_display(&reordered, "Acer").display_handle(), Some(9));
+    assert!(saved_display(&reordered[1..], "Acer").filter.is_empty());
+}
+
+pub fn sources() -> Vec<Source> {
+    let _dpi = PhysicalPixels::enter();
+    let mut list = displays();
     list.extend(windows().into_iter().map(|window| window.source));
     list
 }
@@ -168,6 +255,7 @@ fn cropped(monitor: Monitor, area: RECT) -> Option<Source> {
         return None;
     }
     Some(Source {
+        display_id: None,
         label: format!("Region · {width} × {height}"),
         width,
         height,

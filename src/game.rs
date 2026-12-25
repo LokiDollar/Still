@@ -9,14 +9,15 @@ unsafe extern "system" {
     fn DwmGetWindowAttribute(hwnd: HWND, attr: u32, value: *mut u32, size: u32) -> i32;
 }
 
-struct Target {
+pub struct Target {
+    pub monitor: usize,
+    pub client: (u32, u32),
     fullscreen: bool,
     hz: Option<u32>,
-    size: (u32, u32),
 }
 
 impl Target {
-    fn rate(&self, requested: u32) -> u32 {
+    pub fn rate(&self, requested: u32) -> u32 {
         self.hz.map_or(requested, |hz| requested.min(hz))
     }
 
@@ -32,7 +33,7 @@ impl Target {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Backend {
     Auto,
     Display,
@@ -105,22 +106,16 @@ fn inspect(hwnd: HWND, pid: u32) -> Result<Target> {
         let known =
             EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0;
         let hz = (known && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency);
-        // DXGI output zero on the default adapter is the primary display.
-        // EnumDisplayMonitors order is not a DXGI output index.
-        let fullscreen = info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0
-            && origin.x == bounds.left
+        let fullscreen = origin.x == bounds.left
             && origin.y == bounds.top
             && client.right == width
             && client.bottom == height
-            && known
-            && mode.dmPelsWidth == width as u32
-            && mode.dmPelsHeight == height as u32
-            && mode.Anonymous1.Anonymous2.dmDisplayOrientation == DMDO_DEFAULT
             && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & (WS_EX_LAYERED | WS_EX_TRANSPARENT) == 0;
         Ok(Target {
             fullscreen,
             hz,
-            size: (width as u32, height as u32),
+            monitor: monitor as usize,
+            client: (client.right as u32, client.bottom as u32),
         })
     }
 }
@@ -152,69 +147,54 @@ pub fn focused(s: &Source) -> bool {
     identity(s).is_ok_and(|(hwnd, _)| unsafe { GetForegroundWindow() == hwnd })
 }
 
-pub fn still_foreground(s: &Source) -> bool {
+pub fn still_foreground(s: &Source, monitor: usize) -> bool {
     let _dpi = PhysicalPixels::enter();
     let Ok((hwnd, pid)) = identity(s) else {
         return false;
     };
-    unsafe { GetForegroundWindow() == hwnd && inspect(hwnd, pid).is_ok_and(|t| t.fullscreen) }
+    unsafe {
+        GetForegroundWindow() == hwnd
+            && inspect(hwnd, pid).is_ok_and(|t| t.fullscreen && t.monitor == monitor)
+    }
+}
+
+pub fn target(s: &Source, backend: Backend) -> Result<Target> {
+    let _dpi = PhysicalPixels::enter();
+    let (hwnd, pid) = identity(s)?;
+    let mut target = inspect(hwnd, pid)?;
+    if backend == Backend::Display {
+        // A click on Still gives focus to Still. Only return focus when we
+        // own it, and only for the fullscreen fallback requested by the user.
+        unsafe {
+            let mut foreground_pid = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut foreground_pid);
+            if target.fullscreen && foreground_pid == std::process::id() {
+                SetForegroundWindow(hwnd);
+                target = inspect(hwnd, pid)?;
+            }
+            ensure!(
+                target.display_eligible(GetForegroundWindow() == hwnd),
+                "For display capture, focus the fullscreen game and use the replay or recording shortcut."
+            );
+        }
+    }
+    Ok(target)
 }
 
 pub fn graph(
     s: &Source,
+    target: &Target,
     w: u32,
     h: u32,
     fps: u32,
     cursor: bool,
-    encoder: &str,
-    backend: Backend,
-) -> Result<(String, u32)> {
-    ensure!(
-        w >= 2 && h >= 2 && w.is_multiple_of(2) && h.is_multiple_of(2) && fps > 0,
-        "Invalid game recording dimensions or frame rate."
-    );
-    let _dpi = PhysicalPixels::enter();
-    let (hwnd, pid) = identity(s)?;
-    let target = inspect(hwnd, pid)?;
-    let fps = target.rate(fps);
-    let display = backend == Backend::Display;
-    if display {
-        ensure!(
-            target.display_eligible(unsafe { GetForegroundWindow() } == hwnd),
-            "Bring the game fullscreen on the primary display to use desktop duplication."
-        );
-    }
-    let mouse = cursor as u8;
-    let source = if display {
-        format!("ddagrab=output_idx=0:draw_mouse={mouse}:framerate={fps}:output_fmt=bgra")
-    } else {
-        let sample_rate = target.sample_rate(fps);
-        format!(
-            "gfxcapture=hwnd={hwnd_as_int}:capture_cursor={mouse}:width={w}:height={h}:resize_mode=scale_aspect:max_framerate={sample_rate}:output_fmt=bgra,fps={fps}",
-            hwnd_as_int = hwnd as usize,
-        )
-    };
-    let resize = (display && target.size != (w, h)).then_some((w, h));
-    Ok((convert(source, resize, encoder), fps))
-}
-
-fn convert(mut graph: String, resize: Option<(u32, u32)>, encoder: &str) -> String {
-    if encoder.ends_with("_nvenc") || encoder.ends_with("_amf") {
-        if let Some((w, h)) = resize {
-            graph.push_str(&format!(",scale_d3d11=width={w}:height={h}:format=nv12"));
-        }
-    } else {
-        graph.push_str(",hwdownload,format=bgra");
-        if let Some((w, h)) = resize {
-            graph.push_str(&format!(",scale={w}:{h}"));
-        }
-        graph.push_str(if encoder.ends_with("_qsv") {
-            ",format=nv12"
-        } else {
-            ",format=yuv420p"
-        });
-    }
-    graph
+) -> Result<String> {
+    let (hwnd, _) = identity(s)?;
+    let sample_rate = target.sample_rate(fps);
+    Ok(format!(
+        "gfxcapture=hwnd={}:capture_cursor={}:width={w}:height={h}:resize_mode=scale_aspect:max_framerate={sample_rate}:output_fmt=bgra,fps={fps}",
+        hwnd as usize, cursor as u8
+    ))
 }
 
 #[cfg(test)]
@@ -226,7 +206,8 @@ mod tests {
         let mut target = Target {
             fullscreen: true,
             hz: Some(60),
-            size: (1920, 1080),
+            monitor: 2,
+            client: (1920, 1080),
         };
         assert!(target.display_eligible(true));
         assert!(!target.display_eligible(false));
@@ -239,7 +220,8 @@ mod tests {
         let mut target = Target {
             fullscreen: false,
             hz: Some(60),
-            size: (1920, 1080),
+            monitor: 2,
+            client: (1920, 1080),
         };
         assert_eq!(target.rate(120), 60);
         assert_eq!(target.rate(30), 30);
@@ -252,27 +234,12 @@ mod tests {
         let mut target = Target {
             fullscreen: false,
             hz: Some(319),
-            size: (1920, 1080),
+            monitor: 2,
+            client: (1920, 1080),
         };
         assert_eq!(target.sample_rate(60), 120);
         target.hz = Some(75);
         assert_eq!(target.sample_rate(60), 75);
         assert_eq!(target.sample_rate(target.rate(120)), 75);
-    }
-
-    #[test]
-    fn scales_duplication_surfaces_on_the_gpu_with_nvenc() {
-        let native = convert("ddagrab".into(), None, "h264_nvenc");
-        assert_eq!(native, "ddagrab");
-        let scaled = convert("ddagrab".into(), Some((1280, 720)), "h264_nvenc");
-        assert_eq!(
-            scaled,
-            "ddagrab,scale_d3d11=width=1280:height=720:format=nv12"
-        );
-        let cpu = convert("ddagrab".into(), Some((1280, 720)), "libx264");
-        assert_eq!(
-            cpu,
-            "ddagrab,hwdownload,format=bgra,scale=1280:720,format=yuv420p"
-        );
     }
 }

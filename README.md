@@ -53,7 +53,9 @@ Open **Settings → Keyboard shortcuts**. Select an action and press a key combi
 
 Select **Capture source → Game** and choose the game by its window title. To capture a fullscreen game, switch back to the game and press the record shortcut.
 
-Game Capture starts with Windows Graphics Capture and follows the selected game window in windowed or fullscreen mode. Still can sample the game more frequently than the output frame rate to smooth frame pacing. The encoder receives only the selected output rate, capped at the display refresh rate when known. If window capture fails before delivering video, Still can fall back to DXGI Desktop Duplication for an eligible foreground game on the primary display. That fallback includes overlays and stops when the game loses fullscreen focus. Protected content and some exclusive fullscreen games can block capture. Try borderless mode. Still does not inject code into games.
+Game Capture starts with Windows Graphics Capture and follows the selected game window in windowed or fullscreen mode. Still checks the game’s size and display when you start recording or replay. It can sample the game more frequently than the output frame rate to smooth frame pacing. The encoder receives only the selected output rate, capped at the display refresh rate when known.
+
+If Windows Graphics Capture fails at startup, Still can use DXGI Desktop Duplication on the display that contains the fullscreen game. This fallback includes overlays. It stops if the game loses focus, leaves fullscreen or moves to another display. **Entire display** capture can also use this fallback on the selected monitor. Protected content and some exclusive fullscreen games can block capture. Try borderless mode. Still does not inject code into games.
 
 ### Audio mixer
 

@@ -1,7 +1,7 @@
 use crate::{
     audio,
     buffer::{self, Ring},
-    game, shortcuts,
+    dxgi, game, shortcuts,
     source::Source,
 };
 use anyhow::{Context, Result, ensure};
@@ -108,14 +108,17 @@ impl Config {
         Ok(())
     }
     pub fn dimensions(&self, s: &Source) -> (u32, u32) {
+        self.output_size(s.width, s.height)
+    }
+    fn output_size(&self, width: u32, height: u32) -> (u32, u32) {
         let h = if self.height == 0 {
-            s.height
+            height
         } else {
-            s.height.min(self.height)
+            height.min(self.height)
         }
         .max(2)
             & !1;
-        let w = (s.width as u64 * h as u64 / s.height.max(1) as u64) as u32;
+        let w = (width as u64 * h as u64 / height.max(1) as u64) as u32;
         (w.max(2) & !1, h)
     }
 }
@@ -173,29 +176,58 @@ fn capture(
     synthetic: bool,
     backend: game::Backend,
     plan: &audio::Plan,
-) -> Result<(Child, bool)> {
+) -> Result<(Child, Option<dxgi::Duplication>)> {
     let enc = encoder(c)?;
-    let (w, h) = c.dimensions(s);
+    let _dpi = crate::source::PhysicalPixels::enter();
+    // Display handles and client dimensions can change between selection
+    // and the replay hotkey, especially after a game switches video mode.
+    let current;
+    let s = if let Some(id) = &s.display_id {
+        current = crate::source::displays()
+            .into_iter()
+            .find(|display| display.display_id.as_ref() == Some(id))
+            .context("The selected display disconnected. Choose a display again.")?;
+        &current
+    } else {
+        s
+    };
+    let target = game::is_game(s)
+        .then(|| game::target(s, backend))
+        .transpose()?;
+    let (width, height) = target.as_ref().map_or((s.width, s.height), |t| t.client);
+    let (w, h) = c.output_size(width, height);
+    let rate = target.as_ref().map_or(c.fps, |t| t.rate(c.fps));
     let mut cmd = ff();
     // FFmpeg otherwise creates a CPU-sized filter pool for each stereo output.
     cmd.args(["-filter_threads", "1", "-filter_complex_threads", "1"]);
-    plan.input(&mut cmd);
-    let (mut graph, rate) = if synthetic {
-        (format!("testsrc2=size={w}x{h}:rate={}", c.fps), c.fps)
-    } else if game::is_game(s) {
-        game::graph(s, w, h, c.fps, c.cursor, &enc, backend)?
+    let mut duplication = None;
+    let mut graph = if synthetic {
+        format!("testsrc2=size={w}x{h}:rate={rate}")
+    } else if backend == game::Backend::Display {
+        let monitor = match &target {
+            Some(target) => target.monitor,
+            None => s
+                .display_handle()
+                .context("Select an entire display for desktop duplication.")?,
+        };
+        let output = dxgi::Duplication::open(monitor)?;
+        let resize = ((width, height) != (w, h)).then_some((w, h));
+        let graph = output.graph(&mut cmd, rate, c.cursor, resize, &enc);
+        duplication = Some(output);
+        graph
     } else {
-        (
+        dxgi::bind_graphics_capture(&mut cmd, &enc);
+        let graph = if let Some(target) = &target {
+            game::graph(s, target, w, h, rate, c.cursor)?
+        } else {
             format!(
-                "gfxcapture={}:capture_cursor={}:width={w}:height={h}:max_framerate={}:output_fmt=bgra",
-                s.filter, c.cursor as u8, c.fps
-            ),
-            c.fps,
-        )
+                "gfxcapture={}:capture_cursor={}:width={w}:height={h}:max_framerate={rate}:output_fmt=bgra",
+                s.filter, c.cursor as u8
+            )
+        };
+        dxgi::graphics_capture(graph, &enc)
     };
-    if !synthetic && !game::is_game(s) && (c.encoder == 4 || enc.ends_with("qsv")) {
-        graph.push_str(",hwdownload,format=bgra,format=yuv420p");
-    }
+    plan.input(&mut cmd);
     graph.push_str("[video]");
     cmd.args(["-filter_complex", &graph, "-map", "[video]"]);
     plan.output(&mut cmd);
@@ -222,7 +254,7 @@ fn capture(
         .stderr(Stdio::piped())
         .spawn()
         .context("Cannot launch FFmpeg")
-        .map(|child| (child, graph.starts_with("ddagrab=")))
+        .map(|child| (child, duplication))
 }
 
 pub enum Action {
@@ -343,13 +375,56 @@ fn notify(tx: &Notify, res: Result<String>) {
         Err(e) => Event::Error(e.to_string()),
     });
 }
+
+#[derive(Debug)]
+struct CaptureFailure(String);
+
+impl std::fmt::Display for CaptureFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for CaptureFailure {}
+
+fn capture_error(log: &str) -> anyhow::Error {
+    // A second capture API cannot fix an unavailable encoder or audio device.
+    let line = log
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let detail = line.rsplit_once("] ").map_or(line, |(_, message)| message);
+    let detail: String = detail.chars().take(150).collect();
+    let lower = line.to_ascii_lowercase();
+    if [
+        "_nvenc",
+        "_amf",
+        "_qsv",
+        "libx264",
+        "libx265",
+        "libaom",
+        "error opening encoder",
+    ]
+    .iter()
+    .any(|tag| lower.contains(tag))
+    {
+        return anyhow::anyhow!("Encoder failed. {detail}. Check Settings → Quality.");
+    }
+    if lower.contains("aac @") || lower.contains("audio encoder") {
+        return anyhow::anyhow!("Audio encoding failed. {detail}");
+    }
+    CaptureFailure(format!("Capture failed. {detail}")).into()
+}
+
 struct Session {
     // Disconnect the bounded pipe before Process joins its reader threads.
     rx: mpsc::Receiver<Result<Data>>,
     recycle: mpsc::SyncSender<Vec<u8>>,
     process: Process,
+    duplication: Option<dxgi::Duplication>,
     game_display: Option<Source>,
     retry: Option<(Config, Source)>,
+    first_failure: Option<String>,
     last_fragment: std::time::Instant,
     fragment_wait: std::time::Duration,
     game: bool,
@@ -368,7 +443,7 @@ impl Session {
         events: &Notify,
     ) -> Result<Self> {
         let plan = audio::Plan::new(c.system, c.mic, &c.mixer)?;
-        let (child, display) = capture(&c, &s, false, backend, &plan)?;
+        let (child, duplication) = capture(&c, &s, false, backend, &plan)?;
         let mut process = Process {
             child,
             audio: None,
@@ -404,12 +479,15 @@ impl Session {
                 .recv_timeout(std::time::Duration::from_millis(100))
                 .unwrap_or_default();
             let error = if msg.trim().is_empty() {
-                result
-                    .err()
-                    .unwrap_or_else(|| anyhow::anyhow!("Source closed"))
+                CaptureFailure(
+                    result
+                        .err()
+                        .map_or_else(|| "Source closed.".into(), |e| e.to_string()),
+                )
+                .into()
             } else {
                 eprintln!("{msg}");
-                anyhow::anyhow!("Capture failed. Check the source, codec and encoder.")
+                capture_error(&msg)
             };
             let _ = tx.send(Err(error));
         }));
@@ -418,12 +496,15 @@ impl Session {
             u64::from(c.quality.keyframe_ms.max(1000 / c.fps)) + 150,
         );
         let game = game::is_game(&s);
+        let can_retry = (game || s.display_id.is_some()) && backend == game::Backend::Auto;
         let mut ses = Self {
             process,
             rx,
             recycle,
-            game_display: display.then(|| s.clone()),
-            retry: (game && backend == game::Backend::Auto).then_some((c, s)),
+            game_display: (game && duplication.is_some()).then(|| s.clone()),
+            duplication,
+            retry: can_retry.then_some((c, s)),
+            first_failure: None,
             last_fragment: std::time::Instant::now(),
             fragment_wait,
             game,
@@ -480,9 +561,13 @@ impl Session {
         Ok(Some(path))
     }
     fn check_display(&self) -> Result<()> {
+        let Some(output) = &self.duplication else {
+            return Ok(());
+        };
+        output.validate()?;
         if let Some(target) = &self.game_display {
             ensure!(
-                game::still_foreground(target),
+                game::still_foreground(target, output.monitor()),
                 "Game lost fullscreen focus. Capture stopped."
             );
         }
@@ -499,6 +584,7 @@ impl Session {
         }
         self.last_fragment = std::time::Instant::now();
         self.retry = None;
+        self.first_failure = None;
         if let Some(rec) = &mut self.rec
             && !self.state.paused
         {
@@ -596,7 +682,7 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
         let quit = matches!(cmd, Some(Action::Quit));
         let mut fatal = false;
         let mut timed_out = false;
-        let result = (|| -> Result<()> {
+        let mut result = (|| -> Result<()> {
             if let Some(Action::Start(c, s, replay)) = cmd {
                 if session.is_none() {
                     ensure!(replay || jobs.len() < 3, "Please wait for previous saves");
@@ -705,11 +791,14 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                         fatal = false;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if s.game && s.last_fragment.elapsed() > std::time::Duration::from_secs(6) {
+                        if (s.game || s.retry.is_some() || s.duplication.is_some())
+                            && s.last_fragment.elapsed() > std::time::Duration::from_secs(6)
+                        {
                             fatal = true;
-                            anyhow::bail!(
-                                "No game frames arrived. Restore the game or select another source."
-                            );
+                            return Err(CaptureFailure(
+                                "No video frames arrived within 6 seconds.".into(),
+                            )
+                            .into());
                         }
                         timed_out = true;
                         return Ok(());
@@ -728,6 +817,8 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
         }
         if fatal
             && !quit
+            && let Err(first) = &result
+            && first.is::<CaptureFailure>()
             && let Some((c, source)) = session.as_mut().and_then(|s| s.retry.take())
         {
             let mut previous = session.take().unwrap();
@@ -743,19 +834,29 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                     Ok(next)
                 });
             match retry {
-                Ok(next) => {
+                Ok(mut next) => {
+                    next.first_failure = Some(first.to_string());
                     session = Some(next);
-                    let _ = tx.try_send(Event::Note("Switched game capture backend".into()));
+                    let _ = tx.try_send(Event::Note(
+                        "Using desktop duplication on the selected display.".into(),
+                    ));
                     continue;
                 }
                 Err(e) => {
-                    let _ = tx.try_send(Event::Error(format!("Game capture failed. {e}")));
+                    let _ = tx.try_send(Event::Error(format!("{first} {e}")));
                     let _ = tx.try_send(Event::Status(State::default()));
                     continue;
                 }
             }
         }
         if fatal {
+            if let Some(first) = session.as_mut().and_then(|s| s.first_failure.take())
+                && let Err(error) = &result
+            {
+                result = Err(anyhow::anyhow!(
+                    "{first} Desktop duplication failed. {error}"
+                ));
+            }
             if let Some(s) = &mut session
                 && let Ok(Some(p)) = s.finish(false)
             {
@@ -792,8 +893,23 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
 }
 
 #[cfg(test)]
+mod display_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_retries_only_video_source_failures() {
+        let source = capture_error(
+            "[Parsed_gfxcapture_0 @ 0x1234] Failed to setup graphics capture for monitor (0x80070057)\nOther error",
+        );
+        assert!(source.is::<CaptureFailure>());
+        assert!(source.to_string().contains("0x80070057"));
+        let encoder = capture_error("[h264_nvenc @ 0x1234] No capable devices found");
+        assert!(!encoder.is::<CaptureFailure>());
+        assert!(encoder.to_string().contains("No capable devices found"));
+        assert!(!capture_error("[aac @ 0x1234] Audio error").is::<CaptureFailure>());
+    }
     #[test]
     fn manual_preferences_survive_reload() -> Result<()> {
         let path = prefs();
@@ -827,6 +943,7 @@ mod tests {
     #[test]
     fn scale_preserves_aspect_and_never_upscales() {
         let mut s = Source {
+            display_id: None,
             width: 3840,
             height: 2160,
             label: String::new(),
@@ -878,6 +995,7 @@ mod tests {
     fn check_replay(c: Config) -> Result<()> {
         let interval = c.quality.keyframe_ms as f64 / 1000.;
         let s = Source {
+            display_id: None,
             width: 640,
             height: 360,
             label: String::new(),

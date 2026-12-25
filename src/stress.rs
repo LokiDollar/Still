@@ -18,6 +18,7 @@ pub(super) fn fixture(which: usize) -> Vec<Source> {
     let count = [3, names.len(), 0, 1, 1000][which];
     (0..count)
         .map(|i| Source {
+            display_id: None,
             label: match which {
                 0 => ["Display 1 · 1920 × 1080", "Notes", "Design review"][i].into(),
                 3 => "J".into(),
