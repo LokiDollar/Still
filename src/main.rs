@@ -571,7 +571,7 @@ impl Still {
             );
         }
         if name == "Replay length" {
-            view=view.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Save clip uses this length. The 128 MiB limit can shorten clips at high bitrates."));
+            view=view.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Replay uses temporary disk space above 64 MiB. The 512 MiB total limit can shorten clips."));
         }
         view
     }
