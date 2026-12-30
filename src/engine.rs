@@ -25,6 +25,7 @@ pub struct Config {
     pub mbps: u32,
     pub quality: crate::encoding::Quality,
     pub seconds: u32,
+    pub disk_cache: bool,
     pub codec: usize,
     pub encoder: usize,
     pub cursor: bool,
@@ -44,6 +45,7 @@ impl Default for Config {
             mbps: 10,
             quality: Default::default(),
             seconds: 30,
+            disk_cache: false,
             codec: 0,
             encoder: 0,
             cursor: true,
@@ -493,6 +495,7 @@ impl Session {
             let _ = tx.send(Err(error));
         }));
         let seconds = c.seconds;
+        let disk_cache = c.disk_cache;
         let fragment_wait = std::time::Duration::from_millis(
             u64::from(c.quality.keyframe_ms.max(1000 / c.fps)) + 150,
         );
@@ -510,7 +513,7 @@ impl Session {
             fragment_wait,
             game,
             init: None,
-            ring: Ring::new(seconds),
+            ring: Ring::new(seconds, disk_cache),
             seconds,
             rec: None,
             state: State {
@@ -763,7 +766,7 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
             match cmd {
                 Some(Action::Replay(on)) => {
                     s.state.replay = on;
-                    s.ring = Ring::new(s.seconds);
+                    s.ring.reset(s.seconds);
                     s.state.buffered = 0;
                 }
                 Some(Action::Duration(seconds)) => {
@@ -988,6 +991,7 @@ mod tests {
             fps: 59,
             mbps: 17,
             seconds: 47,
+            disk_cache: true,
             height: 1018,
             quality: crate::encoding::Quality {
                 rate: crate::encoding::RateControl::Cqp,
@@ -1003,6 +1007,8 @@ mod tests {
         config.save()?;
         let loaded = Config::load();
         fs::remove_file(path)?;
+        assert!(loaded.disk_cache);
+        assert!(!serde_json::from_str::<Config>(r#"{"seconds":47}"#)?.disk_cache);
         assert_eq!(loaded.quality, config.quality);
         assert_eq!(
             (loaded.fps, loaded.mbps, loaded.seconds, loaded.height),
@@ -1068,7 +1074,8 @@ mod tests {
         check_replay(Config {
             encoder: 1,
             fps: 60,
-            mbps: 30,
+            mbps: 50,
+            disk_cache: true,
             quality: crate::encoding::Quality {
                 rate: crate::encoding::RateControl::Cbr,
                 ..Default::default()
@@ -1099,7 +1106,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let mut ring = Ring::new(30);
+        let mut ring = Ring::new(30, c.disk_cache);
         let mut init = None;
         let mut all = vec![];
         buffer::read_stream(output.stdout.as_slice(), Vec::new, |v| {
@@ -1125,7 +1132,7 @@ mod tests {
                 "pause",
                 all.into_iter()
                     .enumerate()
-                    .filter_map(|(i, v)| (!(2..6).contains(&i)).then_some(v))
+                    .filter_map(|(i, v)| (!(2..6).contains(&i)).then_some(buffer::Piece::Memory(v)))
                     .collect(),
                 34. - 4. * interval,
             ),

@@ -505,7 +505,7 @@ impl Still {
         self.note("", false);
         true
     }
-    fn options(&self, name: &'static str, cx: &mut Context<Self>) -> Div {
+    fn options(&self, name: &'static str, keyboard: bool, cx: &mut Context<Self>) -> Div {
         let mut view = stack().gap_1();
         if name == "Resolution" {
             view = view.child(self.output_summary(cx));
@@ -571,7 +571,41 @@ impl Still {
             );
         }
         if name == "Replay length" {
-            view=view.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Save clip uses this length. The 128 MiB limit can shorten clips at high bitrates."));
+            let locked = self.pending || self.state.active;
+            let help = if self.c.disk_cache {
+                "Up to 512 MiB total. Above 64 MiB, replay can write continuously to temporary files."
+            } else {
+                "RAM only (128 MiB). Enable caching for longer clips at high bitrates. This can write continuously to disk."
+            };
+            view = view
+                .child(
+                    row().min_h_9().child("Use disk cache").child(
+                        home::toggle("Use disk cache", self.c.disk_cache, keyboard, cx)
+                            .disabled(locked)
+                            .on_change(cx.listener(|this, value: &bool, _, cx| {
+                                if !this.pending && !this.state.active {
+                                    let mut next = this.c.clone();
+                                    next.disk_cache = *value;
+                                    this.apply_settings(next);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(help),
+                )
+                .when(locked, |v| {
+                    v.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Stop recording and replay to change storage."),
+                    )
+                });
         }
         view
     }
@@ -757,7 +791,7 @@ impl Render for Still {
                 Page::Home => self.home(width, keyboard, cx),
                 Page::Settings => self.settings(dense, keyboard, cx),
                 Page::Options("Quality") => self.quality_page(dense, keyboard, cx),
-                Page::Options(name) => self.options(name, cx),
+                Page::Options(name) => self.options(name, keyboard, cx),
                 Page::Manual(name) => self.manual(name, cx),
                 Page::Shortcuts => self.shortcuts(cx),
                 Page::Mixer => self.mixer_page(keyboard, cx),

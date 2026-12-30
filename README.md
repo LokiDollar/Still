@@ -98,7 +98,7 @@ Automatic, AMD, Intel and software encoding offer **Fast**, **Balanced** and **Q
 
 For a first 1080p60 gameplay test on NVIDIA, try **H.264**, **CQP 20**, **P5**, **High quality**, **2 B-frames** and **1 s** between keyframes. Check motion and file size on your own system. If the game or recording stutters, try **P3** and **Low latency**. HEVC and AV1 require a compatible encoder and player.
 
-Short keyframe intervals make replay cuts more precise. Longer intervals can improve compression. Still waits for a complete fragment when you save, pause or stop. A 2-second interval can add about 2 seconds of delay. The 128 MiB replay limit can shorten clips at high bitrates.
+Short keyframe intervals make replay cuts more precise. Longer intervals can improve compression. Still waits for a complete fragment when you save, pause or stop. A 2-second interval can add about 2 seconds of delay. At high bitrates, the default 128 MiB buffer can shorten clips. To keep more footage, stop replay and recording, then enable **Settings → Replay length → Use disk cache**.
 
 | Bitrate in Still | Target video rate |
 | ---: | ---: |
@@ -145,10 +145,12 @@ The rows overlap. Windows reported very little CPU time during the short simulta
 
 - **One encoder serves both modes.** Replay and manual recording consume the same compressed stream. Turning on recording while replay runs does not start a second video encoder. See the [capture session](src/engine.rs).
 - **The GPU can handle the video pipeline.** The native NVENC paths pass D3D frames to the hardware encoder without an explicit download to system memory. Low-latency encoding disables lookahead and B-frames. Automatic mode probes NVENC, AMD AMF and Intel Quick Sync. The Intel and software paths include a frame download. Software encoding can increase CPU use substantially.
-- **Replay keeps compressed video in RAM.** The [rolling buffer](src/buffer.rs) retains complete MP4 fragments and evicts old ones. Replay alone does not continuously write a video file. At 1,250 KB/s, 30 seconds of video needs about 36 MiB before audio and overhead.
+- **Replay keeps compressed video in RAM by default.** The [rolling buffer](src/buffer.rs) retains complete MP4 fragments and evicts old ones. With disk caching off, replay writes no temporary video files. At 1,250 KB/s, 30 seconds of video needs about 36 MiB before audio and overhead.
 - **Saving avoids another encode.** The recorder shares references to buffered fragments, adjusts their timestamps and uses FFmpeg stream copy to finalize the MP4. This avoids another lossy compression pass.
 
-The **128 MiB limit applies only to the rolling buffer**. It excludes the interface, FFmpeg, GPU memory and fragments still in use by saves. Still retains the selected duration plus the fragment that crosses the start time. At 1,250 KB/s, a 5-second replay needs about 6 MiB of video. At high bitrates the memory cap can shorten clips. At an actual video bitrate of 6,250 KB/s the cap holds roughly 21 seconds of video. At 12,500 KB/s it holds roughly 10 seconds before audio and container overhead. Clip boundaries follow keyframes and can differ slightly from the requested duration.
+**Optional disk cache** raises the rolling buffer limit to 512 MiB across RAM and disk. When more than 64 MiB is in memory, a background worker moves older fragments into the Windows temporary directory. Windows deletes the files when replay and all saves release them. At a sustained 100 Mbps, the buffer can hold about 42 seconds of video and write about 45 GB per hour. Slow storage can increase RAM usage. If a write fails or would leave less than 1 GiB free, new fragments stay in RAM for the rest of that replay session, within the 512 MiB limit.
+
+The **default 128 MiB limit applies only to the rolling buffer**. It excludes the interface, FFmpeg, GPU memory and fragments still in use by saves. Still retains the selected duration plus the fragment that crosses the start time. At 1,250 KB/s, a 5-second replay needs about 6 MiB of video. At high bitrates the memory cap can shorten clips. At an actual video bitrate of 6,250 KB/s the cap holds roughly 21 seconds of video. At 12,500 KB/s it holds roughly 10 seconds before audio and container overhead. Clip boundaries follow keyframes and can differ slightly from the requested duration.
 
 ### How to interpret the measurements
 
