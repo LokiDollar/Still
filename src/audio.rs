@@ -593,12 +593,26 @@ fn mix(
                 *peak = peak.max(frame[0].abs()).max(frame[1].abs());
             }
         }
-        for (level, peak) in levels.iter_mut().zip(&peaks) {
-            *level = (*level + 0.025).min(1.0 / peak.max(1.0));
-        }
-        if input.write_all(pcm(&mut block, &levels)).is_err() {
+        if input
+            .write_all(limited_pcm(&mut block, &mut levels, &peaks))
+            .is_err()
+        {
             break;
         }
+    }
+}
+
+fn limited_pcm<'a>(block: &'a mut [Frame], levels: &mut [f32], peaks: &[f32]) -> &'a [u8] {
+    let mut unity = true;
+    for (level, peak) in levels.iter_mut().zip(peaks) {
+        *level = (*level + 0.025).min(1.0 / peak.max(1.0));
+        unity &= *level == 1.0;
+    }
+    // The peak pass already established that unity-gain tracks fit in [-1, 1].
+    if unity {
+        bytemuck::cast_slice(block)
+    } else {
+        pcm(block, levels)
     }
 }
 
@@ -615,6 +629,28 @@ fn pcm<'a>(block: &'a mut [Frame], levels: &[f32]) -> &'a [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unity_and_limiter_release_match_full_sample_pass() {
+        let mut levels = [1., 1.];
+        let mut expected = levels;
+        for peak in [0.5, 2., 0.9]
+            .into_iter()
+            .chain(std::iter::repeat_n(0.6, 45))
+        {
+            let mut block = [[peak, -peak], [0.75, -0.5]];
+            let mut reference = block;
+            let peaks: [f32; 2] = [peak, 0.75];
+            for (level, peak) in expected.iter_mut().zip(peaks) {
+                *level = (*level + 0.025_f32).min(1.0 / peak.max(1.0));
+            }
+            assert_eq!(
+                limited_pcm(&mut block, &mut levels, &peaks),
+                pcm(&mut reference, &expected)
+            );
+            assert_eq!(levels, expected);
+        }
+    }
 
     #[test]
     fn pcm_is_interleaved_limited_and_reuses_the_mix() {

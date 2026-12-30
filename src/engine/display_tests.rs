@@ -130,9 +130,7 @@ fn check_replay(src: &Source, backend: game::Backend, handle: usize) -> Result<(
     }
     let mut replay = session.init.as_ref().unwrap().as_ref().clone();
     let mut timeline = buffer::Timeline::default();
-    for fragment in session.ring.snapshot(1) {
-        timeline.write(&mut replay, &fragment)?;
-    }
+    timeline.write_snapshot(&mut replay, session.ring.snapshot(1))?;
     drop(session);
     ensure!(timeline.seconds() >= 1.);
     // Decode the replay in memory. Check both the aspect and the colored
