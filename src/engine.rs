@@ -14,6 +14,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Arc, mpsc},
     thread,
+    time::Instant,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -418,7 +419,7 @@ fn capture_error(log: &str) -> anyhow::Error {
 
 struct Session {
     // Disconnect the bounded pipe before Process joins its reader threads.
-    rx: mpsc::Receiver<Result<Data>>,
+    rx: mpsc::Receiver<Result<(Instant, Data)>>,
     recycle: mpsc::SyncSender<Vec<u8>>,
     process: Process,
     duplication: Option<dxgi::Duplication>,
@@ -471,7 +472,7 @@ impl Session {
                 out,
                 || spare.try_recv().unwrap_or_default(),
                 |v| {
-                    tx.send(Ok(Arc::new(v)))
+                    tx.send(Ok((Instant::now(), Arc::new(v))))
                         .map_err(|_| anyhow::anyhow!("Stopped"))
                 },
             );
@@ -573,7 +574,7 @@ impl Session {
         }
         Ok(())
     }
-    fn chunk(&mut self, v: Data) -> Result<()> {
+    fn chunk(&mut self, (received, v): (Instant, Data)) -> Result<()> {
         self.check_display()?;
         if self.init.is_none() {
             if let Some(rec) = &mut self.rec {
@@ -582,7 +583,7 @@ impl Session {
             self.init = Some(v);
             return Ok(());
         }
-        self.last_fragment = std::time::Instant::now();
+        self.last_fragment = received;
         self.retry = None;
         self.first_failure = None;
         if let Some(rec) = &mut self.rec
@@ -595,10 +596,15 @@ impl Session {
             rec.clock.write(&mut rec.file, &v)?;
             self.state.elapsed = rec.clock.seconds() as u64;
         }
-        if self.state.replay {
-            self.ring.push(v);
+        let spare = if self.state.replay {
+            let evicted = self.ring.push(v);
             self.state.buffered = self.ring.duration().round() as u32;
-        } else if v.capacity() <= 8 * 1024 * 1024
+            evicted
+        } else {
+            Some(v)
+        };
+        if let Some(v) = spare
+            && v.capacity() <= 8 * 1024 * 1024
             && let Ok(bytes) = Arc::try_unwrap(v)
         {
             // Reuse one ordinary fragment. Never block the writer
@@ -642,6 +648,32 @@ fn recover(tx: &Notify) {
         }
     }
 }
+enum CutEvent {
+    Header,
+    Media(Instant),
+    Timeout,
+}
+
+// Queued fragments belong to the recording, but only new media completes a cut.
+fn drain_to_boundary(
+    requested: Instant,
+    deadline: Instant,
+    mut receive: impl FnMut(std::time::Duration) -> Result<CutEvent>,
+) -> Result<()> {
+    loop {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            break;
+        }
+        match receive(timeout)? {
+            CutEvent::Timeout => break,
+            CutEvent::Media(time) if time >= requested => break,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
     let mut session: Option<Session> = None;
     let recovery_tx = tx.clone();
@@ -705,23 +737,28 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                     && matches!(cmd, Some(Action::Record | Action::Pause | Action::Quit)))
             {
                 // The first message can be the MP4 header. Wait for a complete GOP.
-                let mut deadline = std::time::Instant::now() + s.fragment_wait;
-                // Starting an encoder and filling its lookahead queue takes
-                // extra time before the first keyframe reaches the muxer.
+                let requested = Instant::now();
+                let mut deadline = requested + s.fragment_wait;
                 if s.init.is_none() {
                     deadline += std::time::Duration::from_secs(1);
                 }
-                while let Ok(fragment) =
-                    s.rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                {
+                fatal = true;
+                drain_to_boundary(requested, deadline, |timeout| {
+                    let fragment = match s.rx.recv_timeout(timeout) {
+                        Ok(data) => data?,
+                        Err(mpsc::RecvTimeoutError::Timeout) => return Ok(CutEvent::Timeout),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Capture ended"),
+                    };
                     let media = s.init.is_some();
-                    fatal = true;
-                    s.chunk(fragment?)?;
-                    fatal = false;
-                    if media {
-                        break;
-                    }
-                }
+                    let received = fragment.0;
+                    s.chunk(fragment)?;
+                    Ok(if media {
+                        CutEvent::Media(received)
+                    } else {
+                        CutEvent::Header
+                    })
+                })?;
+                fatal = false;
             }
             match cmd {
                 Some(Action::Replay(on)) => {
@@ -759,9 +796,7 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                                 let (mut file, path) = new_file("Clip")?;
                                 file.write_all(&header)?;
                                 let mut clock = buffer::Timeline::default();
-                                for p in pieces {
-                                    clock.write(&mut file, &p)?;
-                                }
+                                clock.write_snapshot(&mut file, pieces)?;
                                 drop(file);
                                 finalize(&path, &tracks)
                             })(),
@@ -899,6 +934,41 @@ mod display_tests;
 mod tests {
     use super::*;
     #[test]
+    fn cuts_skip_headers_and_backlog_and_stop_at_first_new_fragment() {
+        let now = Instant::now();
+        let deadline = now + std::time::Duration::from_secs(1);
+        let mut queue = [
+            CutEvent::Header,
+            CutEvent::Media(now - std::time::Duration::from_millis(1)),
+            CutEvent::Media(now),
+            CutEvent::Timeout,
+        ]
+        .into_iter();
+        drain_to_boundary(now, deadline, |_| Ok(queue.next().unwrap())).unwrap();
+        assert_eq!(queue.len(), 1);
+        drain_to_boundary(now, now, |_| panic!("expired cut waited")).unwrap();
+    }
+
+    #[test]
+    fn cut_preserves_completed_media_on_timeout_and_propagates_capture_errors() {
+        let now = Instant::now();
+        let deadline = now + std::time::Duration::from_secs(1);
+        let mut queue = [
+            CutEvent::Media(now - std::time::Duration::from_millis(1)),
+            CutEvent::Timeout,
+            CutEvent::Media(now),
+        ]
+        .into_iter();
+        drain_to_boundary(now, deadline, |_| Ok(queue.next().unwrap())).unwrap();
+        assert_eq!(queue.len(), 1);
+        let error = drain_to_boundary(now, deadline, |_| {
+            Err(CaptureFailure("Source closed".into()).into())
+        })
+        .unwrap_err();
+        assert!(error.is::<CaptureFailure>());
+    }
+
+    #[test]
     fn capture_retries_only_video_source_failures() {
         let source = capture_error(
             "[Parsed_gfxcapture_0 @ 0x1234] Failed to setup graphics capture for monitor (0x80070057)\nOther error",
@@ -992,6 +1062,21 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires FFmpeg and NVIDIA NVENC"]
+    fn high_bitrate_replay_and_pause() -> Result<()> {
+        check_replay(Config {
+            encoder: 1,
+            fps: 60,
+            mbps: 30,
+            quality: crate::encoding::Quality {
+                rate: crate::encoding::RateControl::Cbr,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
     fn check_replay(c: Config) -> Result<()> {
         let interval = c.quality.keyframe_ms as f64 / 1000.;
         let s = Source {
@@ -1055,9 +1140,7 @@ mod tests {
             let mut file = File::create_new(&path)?;
             file.write_all(&init)?;
             let mut timeline = buffer::Timeline::default();
-            for v in pieces {
-                timeline.write(&mut file, &v)?;
-            }
+            timeline.write_snapshot(&mut file, pieces)?;
             drop(file);
             ensure!(
                 (expected - 0.1
@@ -1192,9 +1275,10 @@ fn moving_capture(game_source: bool, mbps: u32, quality: crate::encoding::Qualit
         // replay of the moving test pattern and look for repeated images.
         let mut replay = session.init.as_ref().unwrap().as_ref().clone();
         let mut clock = buffer::Timeline::default();
-        for fragment in session.ring.snapshot(if game_source { 6 } else { 2 }) {
-            clock.write(&mut replay, &fragment)?;
-        }
+        clock.write_snapshot(
+            &mut replay,
+            session.ring.snapshot(if game_source { 6 } else { 2 }),
+        )?;
         drop(session);
         let mut decoder = ff()
             .args([

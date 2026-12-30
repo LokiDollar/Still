@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     sync::Arc,
 };
 
@@ -165,23 +165,20 @@ impl Ring {
         self.trim();
     }
 
-    pub fn push(&mut self, fragment: Arc<Vec<u8>>) {
+    pub fn push(&mut self, fragment: Arc<Vec<u8>>) -> Option<Arc<Vec<u8>>> {
         if self.limit == 0 || fragment.len() > MAX_BYTES {
-            return;
+            return None;
         }
-        let Some(ticks) = video_ticks(&fragment) else {
-            return;
-        };
-        let Some(total) = self.ticks.checked_add(ticks) else {
-            return;
-        };
-        self.ticks = total;
-        self.bytes += fragment.len();
+        let ticks = video_ticks(&fragment)?;
+        self.ticks = self.ticks.checked_add(ticks)?;
+        // Recycled buffers can retain spare capacity after a large fragment.
+        self.bytes += fragment.capacity();
         self.fragments.push_back((ticks, fragment));
-        self.trim();
+        self.trim()
     }
 
-    fn trim(&mut self) {
+    fn trim(&mut self) -> Option<Arc<Vec<u8>>> {
+        let mut spare = None;
         // Keep the whole fragment that crosses the requested start time.
         while let Some((oldest, _)) = self.fragments.front() {
             if self.bytes <= MAX_BYTES && self.ticks - oldest < self.limit {
@@ -189,8 +186,10 @@ impl Ring {
             }
             let (ticks, data) = self.fragments.pop_front().unwrap();
             self.ticks -= ticks;
-            self.bytes -= data.len();
+            self.bytes -= data.capacity();
+            spare = Some(data);
         }
+        spare
     }
 
     pub fn snapshot(&self, seconds: u32) -> Vec<Arc<Vec<u8>>> {
@@ -319,6 +318,23 @@ mod tests {
     }
 
     #[test]
+    fn recycled_capacity_counts_toward_budget_and_saved_frames_stay_shared() {
+        let mut ring = Ring::new(1);
+        let mut padded = Vec::with_capacity(4096);
+        padded.extend_from_slice(&fragment(45000));
+        assert!(ring.push(Arc::new(padded)).is_none());
+        assert_eq!(ring.bytes, 4096);
+        let saved = ring.snapshot(1);
+        let next = fragment(45000);
+        let spare = ring.push(next.clone()).unwrap();
+        assert!(Arc::ptr_eq(&saved[0], &spare));
+        assert!(Arc::try_unwrap(spare).is_err());
+        assert_eq!(ring.bytes, next.capacity());
+        drop(next);
+        assert!(Arc::try_unwrap(ring.push(fragment(45000)).unwrap()).is_ok());
+    }
+
+    #[test]
     fn retains_whole_fragments_and_shares_chronological_snapshots() {
         let mut ring = Ring::new(2);
         let a = fragment(67500);
@@ -353,6 +369,19 @@ impl Timeline {
     pub fn seconds(&self) -> f64 {
         self.ticks[0] as f64 / TIMESCALE as f64
     }
+    pub fn write_snapshot(
+        &mut self,
+        out: &mut impl Write,
+        pieces: Vec<Arc<Vec<u8>>>,
+    ) -> Result<()> {
+        let mut writer = std::io::BufWriter::with_capacity(32 * 1024, out);
+        for piece in pieces {
+            self.write(&mut writer, &piece)?;
+        }
+        writer.flush()?;
+        Ok(())
+    }
+
     pub fn write(&mut self, out: &mut impl std::io::Write, fragment: &[u8]) -> Result<()> {
         let mut boxes = fragment;
         let (_, mut moof) = next_box(&mut boxes).context("Missing movie fragment")?;
