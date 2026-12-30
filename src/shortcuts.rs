@@ -41,7 +41,7 @@ impl Bindings {
         }
         if !key
             .mods
-            .intersects(HotMods::CONTROL | HotMods::ALT | HotMods::SUPER)
+            .intersects(HotMods::CONTROL | HotMods::ALT | HotMods::META)
             && !matches!(key.key.to_string().strip_prefix('F'), Some(n) if n.parse::<u8>().is_ok())
         {
             return Err("Include Ctrl, Alt or Win with a letter or number.".into());
@@ -321,7 +321,7 @@ mod tests {
         assert_eq!(
             b.key(2).unwrap(),
             Some(HotKey::new(
-                Some(HotMods::CONTROL | HotMods::ALT | HotMods::SHIFT | HotMods::SUPER),
+                Some(HotMods::CONTROL | HotMods::ALT | HotMods::SHIFT | HotMods::META),
                 Code::KeyJ
             ))
         );

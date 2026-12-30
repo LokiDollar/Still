@@ -1,18 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::VecDeque,
-    fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Read, Seek, Write},
-    os::windows::fs::OpenOptionsExt,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    io::{BufRead, BufReader, Read, Write},
+    sync::Arc,
 };
 
 const MAX_BYTES: usize = 128 * 1024 * 1024;
-const REPLAY_BYTES: usize = 512 * 1024 * 1024;
 const TIMESCALE: u64 = 90_000;
 
 fn header(input: &mut impl Read, bytes: &mut [u8; 16]) -> Result<(usize, usize)> {
@@ -29,6 +22,15 @@ fn header(input: &mut impl Read, bytes: &mut [u8; 16]) -> Result<(usize, usize)>
         "invalid MP4 box size {size}"
     );
     Ok((len, size as usize))
+}
+
+// A normal 2-second GOP at 100 Mbps is about 25 MB. Reuse that storage
+// for the next read, but do not pin exceptional spikes or copy live saves.
+pub fn recycle(data: Arc<Vec<u8>>) -> Option<Vec<u8>> {
+    if data.capacity() > MAX_BYTES / 4 {
+        return None;
+    }
+    Arc::try_unwrap(data).ok()
 }
 
 pub fn read_stream(
@@ -151,132 +153,25 @@ fn video_ticks(mut fragment: &[u8]) -> Option<u64> {
     (ticks > 0).then_some(ticks)
 }
 
-const HOT_BYTES: usize = 64 * 1024 * 1024;
-type Data = Arc<Vec<u8>>;
-
-#[derive(Clone)]
-pub enum Piece {
-    Memory(Data),
-    Disk(Arc<Mutex<File>>, usize),
-}
-
-impl Piece {
-    fn read_into<'a>(&'a self, scratch: &'a mut Vec<u8>) -> Result<&'a [u8]> {
-        match self {
-            Self::Memory(data) => Ok(data),
-            Self::Disk(file, len) => {
-                // Keep the largest initialized buffer across reads of varying sizes.
-                if scratch.len() < *len {
-                    scratch.reserve_exact(*len - scratch.len());
-                    scratch.resize(*len, 0);
-                }
-                let bytes = &mut scratch[..*len];
-                let mut file = file.lock().unwrap();
-                file.rewind()?;
-                file.read_exact(bytes)?;
-                Ok(bytes)
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn read(&self) -> Result<Data> {
-        match self {
-            Self::Memory(data) => Ok(data.clone()),
-            Self::Disk(..) => Ok(Arc::new(self.read_into(&mut Vec::new())?.to_vec())),
-        }
-    }
-}
-
-fn cache_file(data: &[u8]) -> Result<File> {
-    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir();
-    ensure!(
-        fs2::available_space(&dir)? > 1024 * 1024 * 1024 + data.len() as u64,
-        "Low disk space"
-    );
-    let path = dir.join(format!(
-        "still-{}-{}.cache",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(path)?;
-    file.write_all(data)?;
-    Ok(file)
-}
-
-// At most one write is outstanding. Capture never waits for the cache.
-struct Cache {
-    tx: mpsc::SyncSender<Data>,
-    rx: mpsc::Receiver<(Data, Result<File>)>,
-    busy: bool,
-}
-
-impl Cache {
-    fn start() -> std::io::Result<Self> {
-        let (tx, work) = mpsc::sync_channel::<Data>(1);
-        let (done, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("replay-cache".into())
-            .spawn(move || {
-                while let Ok(data) = work.recv() {
-                    let result = cache_file(&data);
-                    if done.send((data, result)).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self {
-            tx,
-            rx,
-            busy: false,
-        })
-    }
-}
-
 #[derive(Default)]
 pub struct Ring {
     limit: u64,
     ticks: u64,
     bytes: usize,
-    fragments: VecDeque<(u64, usize, Piece)>,
-    resident: usize,
-    cache: Option<Cache>,
-    cache_failed: bool,
-    disk_cache: bool,
+    fragments: VecDeque<(u64, Arc<Vec<u8>>)>,
 }
 
 impl Ring {
-    pub fn new(seconds: u32, disk_cache: bool) -> Self {
+    pub fn new(seconds: u32) -> Self {
         Self {
-            disk_cache,
             limit: u64::from(seconds) * TIMESCALE,
             ..Self::default()
         }
     }
 
-    pub fn reset(&mut self, seconds: u32) {
-        *self = Self::new(seconds, self.disk_cache);
-    }
-
-    fn budget(&self) -> usize {
-        if self.disk_cache {
-            REPLAY_BYTES
-        } else {
-            MAX_BYTES
-        }
-    }
-
     pub fn resize(&mut self, seconds: u32) {
         self.limit = u64::from(seconds) * TIMESCALE;
-        self.trim(self.budget());
+        self.trim();
     }
 
     pub fn push(&mut self, fragment: Arc<Vec<u8>>) -> Option<Arc<Vec<u8>>> {
@@ -285,102 +180,39 @@ impl Ring {
         }
         let ticks = video_ticks(&fragment)?;
         self.ticks = self.ticks.checked_add(ticks)?;
-        // Recycled vectors may have spare capacity beyond the encoded payload.
+        // Recycled buffers can retain spare capacity after a large fragment.
         self.bytes += fragment.capacity();
-        self.resident += fragment.capacity();
-        self.fragments
-            .push_back((ticks, fragment.capacity(), Piece::Memory(fragment)));
-        let spare = self.finish_write();
-        let evicted = self.trim(self.budget());
-        self.schedule_write();
-        evicted.or(spare)
+        self.fragments.push_back((ticks, fragment));
+        self.trim()
     }
 
-    fn finish_write(&mut self) -> Option<Data> {
-        let cache = self.cache.as_mut()?;
-        if !cache.busy {
-            return None;
-        }
-        let (data, result) = cache.rx.try_recv().ok()?;
-        cache.busy = false;
-        let Ok(file) = result else {
-            // Keep the originals in memory for the rest of this replay session.
-            self.cache_failed = true;
-            self.cache = None;
-            return None;
-        };
-        if let Some((_, size, piece)) = self
-            .fragments
-            .iter_mut()
-            .find(|(_, _, p)| matches!(p, Piece::Memory(v) if Arc::ptr_eq(v, &data)))
-        {
-            *piece = Piece::Disk(Arc::new(Mutex::new(file)), data.len());
-            self.resident -= *size;
-            // Files contain the payload only. Release unused vector capacity.
-            self.bytes -= *size - data.len();
-            *size = data.len();
-        }
-        Some(data)
-    }
-
-    fn schedule_write(&mut self) {
-        if !self.disk_cache || self.cache_failed || self.resident <= HOT_BYTES {
-            return;
-        }
-        if self.cache.is_none() {
-            self.cache = Cache::start().ok();
-        }
-        let Some(cache) = self.cache.as_mut() else {
-            self.cache_failed = true;
-            return;
-        };
-        if !cache.busy
-            && let Some(data) = self.fragments.iter().find_map(|(_, _, p)| match p {
-                Piece::Memory(data) => Some(data.clone()),
-                Piece::Disk(..) => None,
-            })
-        {
-            cache.busy = cache.tx.try_send(data).is_ok();
-        }
-    }
-
-    fn trim(&mut self, budget: usize) -> Option<Data> {
+    fn trim(&mut self) -> Option<Arc<Vec<u8>>> {
         let mut spare = None;
-        while let Some((oldest, _, _)) = self.fragments.front() {
-            if self.bytes <= budget && self.ticks - oldest < self.limit {
+        // Keep the whole fragment that crosses the requested start time.
+        while let Some((oldest, _)) = self.fragments.front() {
+            if self.bytes <= MAX_BYTES && self.ticks - oldest < self.limit {
                 break;
             }
-            let (ticks, size, piece) = self.fragments.pop_front().unwrap();
+            let (ticks, data) = self.fragments.pop_front().unwrap();
             self.ticks -= ticks;
-            self.bytes -= size;
-            if let Piece::Memory(data) = piece {
-                self.resident -= size;
-                spare = Some(data);
-            }
+            self.bytes -= data.capacity();
+            spare = Some(data);
         }
         spare
     }
 
-    pub fn snapshot(&self, seconds: u32) -> Vec<Piece> {
+    pub fn snapshot(&self, seconds: u32) -> Vec<Arc<Vec<u8>>> {
         let mut remaining = u64::from(seconds) * TIMESCALE;
         let mut result = Vec::new();
-        for (ticks, _, data) in self.fragments.iter().rev() {
+        for (ticks, data) in self.fragments.iter().rev() {
             if remaining == 0 {
                 break;
             }
-            result.push(data.clone());
+            result.push(Arc::clone(data));
             remaining = remaining.saturating_sub(*ticks);
         }
         result.reverse();
         result
-    }
-
-    #[cfg(test)]
-    fn contents(&self, seconds: u32) -> Vec<Data> {
-        self.snapshot(seconds)
-            .iter()
-            .map(|p| p.read().unwrap())
-            .collect()
     }
 
     pub fn duration(&self) -> f64 {
@@ -495,132 +327,94 @@ mod tests {
     }
 
     #[test]
-    fn ram_only_never_starts_a_cache_and_reset_preserves_the_choice() {
-        let mut ring = Ring::new(30, false);
-        let mut data = Vec::with_capacity(HOT_BYTES + 1);
-        data.extend_from_slice(&fragment(45000));
-        ring.push(Arc::new(data));
-        assert!(ring.cache.is_none());
-        assert_eq!(ring.budget(), MAX_BYTES);
-        ring.reset(15);
-        assert!(!ring.disk_cache);
-        let mut ring = Ring::new(30, true);
-        ring.reset(15);
-        assert_eq!(ring.budget(), REPLAY_BYTES);
-    }
-
-    #[test]
-    fn background_cache_preserves_bytes_across_reset() {
-        let mut ring = Ring::new(30, true);
-        let original = fragment(45000);
-        let mut padded = Vec::with_capacity(HOT_BYTES + 1);
-        padded.extend_from_slice(&original);
-        ring.push(Arc::new(padded));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while ring.finish_write().is_none() {
-            assert!(!ring.cache_failed && std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+    fn day_of_rolling_replay_keeps_snapshots_stable_and_bounds_storage() {
+        // Two half-second fragments per second. Check logical time without a real-time wait.
+        let mut ring = Ring::new(30);
+        let sample = fragment(22500);
+        let mut saved: Vec<Arc<Vec<u8>>> = Vec::new();
+        let mut spare = None;
+        for i in 0..(24 * 60 * 60 * 2u32) {
+            if i % 1200 == 0 {
+                ring.resize(if i % 2400 == 0 { 30 } else { 15 });
+            }
+            let mut bytes = spare.take().unwrap_or_else(|| sample.to_vec());
+            *bytes.last_mut().unwrap() = i as u8;
+            spare = ring.push(Arc::new(bytes)).and_then(recycle);
+            assert!(ring.bytes <= MAX_BYTES && ring.ticks <= ring.limit);
+            if i % 120 == 119 {
+                if let Some(previous) = saved.last() {
+                    assert_eq!(previous.last(), Some(&((i - 120) as u8)));
+                }
+                saved = ring.snapshot(15);
+                assert_eq!(saved.len(), 30);
+                for (offset, frame) in saved.iter().rev().enumerate() {
+                    assert_eq!(frame.last(), Some(&((i - offset as u32) as u8)));
+                }
+            }
         }
-        let saved = ring.snapshot(30);
-        assert!(matches!(saved[0], Piece::Disk(..)));
-        ring.reset(30);
-        assert_eq!(saved[0].read().unwrap(), original);
-    }
-
-    #[test]
-    fn cached_fragment_charges_only_the_written_payload() {
-        let mut padded = Vec::with_capacity(4096);
-        padded.extend_from_slice(&fragment(45000));
-        let size = padded.len();
-        let mut ring = completed_cache_write(Ok(cache_file(&padded).unwrap()), Arc::new(padded));
-        assert_eq!(ring.bytes, size);
         ring.resize(0);
-        assert_eq!((ring.bytes, ring.resident), (0, 0));
-    }
-
-    fn completed_cache_write(result: Result<File>, data: Data) -> Ring {
-        let mut ring = Ring::new(1, true);
-        ring.push(data.clone());
-        let (tx, _work) = mpsc::sync_channel(1);
-        let (done, rx) = mpsc::channel();
-        done.send((data, result)).unwrap();
-        ring.cache = Some(Cache { tx, rx, busy: true });
-        ring.finish_write();
-        ring
+        assert_eq!((ring.bytes, ring.ticks, ring.fragments.len()), (0, 0, 0));
     }
 
     #[test]
-    fn cache_reads_reuse_storage_and_reject_truncation() {
-        let mut scratch = Vec::new();
-        let file = Arc::new(Mutex::new(cache_file(&[7; 4096]).unwrap()));
-        let large = Piece::Disk(file.clone(), 4096);
-        let small = Piece::Disk(file.clone(), 16);
-        let ptr = large.read_into(&mut scratch).unwrap().as_ptr();
-        let bytes = small.read_into(&mut scratch).unwrap();
-        assert_eq!(bytes, &[7; 16]);
-        assert_eq!(ptr, bytes.as_ptr());
-        file.lock().unwrap().set_len(4).unwrap();
-        assert!(small.read_into(&mut scratch).is_err());
+    fn high_bitrate_reuses_evictions_without_exceeding_the_ram_cap() {
+        let mut ring = Ring::new(30);
+        let mut spare = None;
+        let mut allocations = 0;
+        for _ in 0..100 {
+            // Reserve 100 Mbps x 2 seconds without filling 25 MB of dummy video.
+            let data = spare.take().unwrap_or_else(|| {
+                allocations += 1;
+                let mut data = Vec::with_capacity(25_000_000);
+                data.extend_from_slice(&fragment(90000));
+                data
+            });
+            spare = ring.push(Arc::new(data)).and_then(recycle);
+            assert!(ring.bytes <= MAX_BYTES);
+        }
+        assert_eq!(allocations, 6);
+        assert_eq!(ring.duration(), 10.);
+        let save = ring.snapshot(10);
+        assert!(
+            ring.push(Arc::new(spare.unwrap()))
+                .and_then(recycle)
+                .is_none()
+        );
+        assert_eq!(save.len(), 5);
     }
 
     #[test]
-    fn cached_snapshot_survives_eviction_and_concurrent_saves() {
-        let first = fragment(45000);
-        let mut ring = completed_cache_write(Ok(cache_file(&first).unwrap()), first.clone());
-        assert_eq!(ring.resident, 0);
-        let saved = ring.snapshot(1);
-        ring.push(fragment(90000));
-        drop(ring);
-        let second = saved[0].clone();
-        let reader = std::thread::spawn(move || second.read().unwrap());
-        assert_eq!(saved[0].read().unwrap(), first);
-        assert_eq!(reader.join().unwrap(), first);
-    }
-
-    #[test]
-    fn failed_cache_write_keeps_replay_in_memory() {
-        let first = fragment(45000);
-        let ring = completed_cache_write(Err(anyhow::anyhow!("disk full")), first.clone());
-        assert!(ring.cache_failed);
-        assert_eq!(ring.resident, first.capacity());
-        assert_eq!(ring.contents(1), [first]);
-    }
-
-    #[test]
-    fn replay_counts_allocated_capacity_and_returns_only_evicted_storage() {
-        let mut ring = Ring::new(30, false);
+    fn recycled_capacity_counts_toward_budget_and_saved_frames_stay_shared() {
+        let mut ring = Ring::new(1);
         let mut padded = Vec::with_capacity(4096);
         padded.extend_from_slice(&fragment(45000));
         assert!(ring.push(Arc::new(padded)).is_none());
-        let saved = ring.contents(1);
-        let latest = fragment(45000);
-        ring.push(latest.clone());
-        let old = ring.trim(4096).unwrap();
-        assert!(Arc::ptr_eq(&saved[0], &old));
-        assert!(Arc::try_unwrap(old).is_err());
-        assert_eq!(ring.bytes, latest.capacity());
-        assert_eq!(ring.contents(30), [latest]);
-        drop(saved);
-        ring.resize(1);
-        let spare = ring.push(fragment(45000)).unwrap();
-        assert!(Arc::try_unwrap(spare).is_ok());
+        assert_eq!(ring.bytes, 4096);
+        let saved = ring.snapshot(1);
+        let next = fragment(45000);
+        let spare = ring.push(next.clone()).unwrap();
+        assert!(Arc::ptr_eq(&saved[0], &spare));
+        assert!(Arc::try_unwrap(spare).is_err());
+        assert_eq!(ring.bytes, next.capacity());
+        drop(next);
+        assert!(Arc::try_unwrap(ring.push(fragment(45000)).unwrap()).is_ok());
     }
 
     #[test]
     fn retains_whole_fragments_and_shares_chronological_snapshots() {
-        let mut ring = Ring::new(2, false);
+        let mut ring = Ring::new(2);
         let a = fragment(67500);
         let b = fragment(45000);
         ring.push(a.clone());
         ring.push(b.clone());
         assert_eq!(ring.duration(), 2.5);
-        assert!(ring.contents(0).is_empty());
-        assert_eq!(ring.contents(1), std::slice::from_ref(&b));
-        let saved = ring.contents(2);
+        assert!(ring.snapshot(0).is_empty());
+        assert_eq!(ring.snapshot(1), std::slice::from_ref(&b));
+        let saved = ring.snapshot(2);
         assert!(Arc::ptr_eq(&saved[0], &a));
         ring.push(b.clone());
         assert_eq!(ring.duration(), 2.0);
-        assert_eq!(ring.contents(10), [b.clone(), b.clone()]);
+        assert_eq!(ring.snapshot(10), [b.clone(), b.clone()]);
         ring.resize(1);
         assert_eq!(ring.duration(), 1.);
         ring.resize(4);
@@ -641,12 +435,14 @@ impl Timeline {
     pub fn seconds(&self) -> f64 {
         self.ticks[0] as f64 / TIMESCALE as f64
     }
-    pub fn write_snapshot(&mut self, out: &mut impl Write, pieces: Vec<Piece>) -> Result<()> {
-        let mut scratch = Vec::new();
-        // Coalesce timestamp patches while allowing large payloads to bypass the buffer.
+    pub fn write_snapshot(
+        &mut self,
+        out: &mut impl Write,
+        pieces: Vec<Arc<Vec<u8>>>,
+    ) -> Result<()> {
         let mut writer = std::io::BufWriter::with_capacity(32 * 1024, out);
         for piece in pieces {
-            self.write(&mut writer, piece.read_into(&mut scratch)?)?;
+            self.write(&mut writer, &piece)?;
         }
         writer.flush()?;
         Ok(())

@@ -25,7 +25,6 @@ pub struct Config {
     pub mbps: u32,
     pub quality: crate::encoding::Quality,
     pub seconds: u32,
-    pub disk_cache: bool,
     pub codec: usize,
     pub encoder: usize,
     pub cursor: bool,
@@ -45,7 +44,6 @@ impl Default for Config {
             mbps: 10,
             quality: Default::default(),
             seconds: 30,
-            disk_cache: false,
             codec: 0,
             encoder: 0,
             cursor: true,
@@ -61,6 +59,11 @@ impl Default for Config {
 }
 pub const CODECS: [&str; 3] = ["H.264", "HEVC", "AV1"];
 pub const ENCODERS: [&str; 5] = ["Automatic", "NVIDIA", "AMD", "Intel", "Software · CPU"];
+#[cfg(test)]
+pub fn folder() -> PathBuf {
+    std::env::temp_dir().join(format!("still-test-videos-{}", std::process::id()))
+}
+#[cfg(not(test))]
 pub fn folder() -> PathBuf {
     let dirs = directories::UserDirs::new().unwrap();
     dirs.video_dir().unwrap_or(dirs.home_dir()).join("Still")
@@ -428,7 +431,8 @@ struct Session {
     game_display: Option<Source>,
     retry: Option<(Config, Source)>,
     first_failure: Option<String>,
-    last_fragment: std::time::Instant,
+    last_fragment: Instant,
+    last_clip: Option<Instant>,
     fragment_wait: std::time::Duration,
     game: bool,
     init: Option<Data>,
@@ -495,7 +499,6 @@ impl Session {
             let _ = tx.send(Err(error));
         }));
         let seconds = c.seconds;
-        let disk_cache = c.disk_cache;
         let fragment_wait = std::time::Duration::from_millis(
             u64::from(c.quality.keyframe_ms.max(1000 / c.fps)) + 150,
         );
@@ -509,11 +512,12 @@ impl Session {
             duplication,
             retry: can_retry.then_some((c, s)),
             first_failure: None,
-            last_fragment: std::time::Instant::now(),
+            last_fragment: Instant::now(),
+            last_clip: None,
             fragment_wait,
             game,
             init: None,
-            ring: Ring::new(seconds, disk_cache),
+            ring: Ring::new(seconds),
             seconds,
             rec: None,
             state: State {
@@ -606,12 +610,8 @@ impl Session {
         } else {
             Some(v)
         };
-        if let Some(v) = spare
-            && v.capacity() <= 8 * 1024 * 1024
-            && let Ok(bytes) = Arc::try_unwrap(v)
-        {
-            // Reuse one ordinary fragment. Never block the writer
-            // or retain exceptional bitrate spikes and saved replay snapshots.
+        if let Some(bytes) = spare.and_then(buffer::recycle) {
+            // The reader can hold at most one spare. Never block capture.
             let _ = self.recycle.try_send(bytes);
         }
         Ok(())
@@ -677,7 +677,22 @@ fn drain_to_boundary(
     Ok(())
 }
 
-pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
+// Timestamp at submission. While one save waits for its keyframe, more
+// shortcuts may arrive for the very same fragment.
+pub struct Commands(mpsc::Sender<(Instant, Action)>);
+
+impl Commands {
+    pub fn channel() -> (Self, mpsc::Receiver<(Instant, Action)>) {
+        let (tx, rx) = mpsc::channel();
+        (Self(tx), rx)
+    }
+
+    pub fn send(&self, action: Action) -> Result<(), ()> {
+        self.0.send((Instant::now(), action)).map_err(|_| ())
+    }
+}
+
+pub fn worker(rx: mpsc::Receiver<(Instant, Action)>, tx: Notify) {
     let mut session: Option<Session> = None;
     let recovery_tx = tx.clone();
     let recovery = thread::spawn(move || recover(&recovery_tx));
@@ -685,13 +700,17 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
     loop {
         jobs.retain(|j| !j.is_finished());
         let cmd = if session.is_none() {
-            Some(rx.recv().unwrap_or(Action::Quit))
+            Some(rx.recv().unwrap_or_else(|_| (Instant::now(), Action::Quit)))
         } else {
             match rx.try_recv() {
                 Ok(a) => Some(a),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Action::Quit),
+                Err(mpsc::TryRecvError::Disconnected) => Some((Instant::now(), Action::Quit)),
                 _ => None,
             }
+        };
+        let (requested, cmd) = match cmd {
+            Some((time, action)) => (time, Some(action)),
+            None => (Instant::now(), None),
         };
         if let Some(Action::Install(installer, tray)) = cmd {
             use crate::update::Phase;
@@ -716,7 +735,7 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
         }
         let quit = matches!(cmd, Some(Action::Quit));
         let mut fatal = false;
-        let mut timed_out = false;
+        let mut skip_status = false;
         let mut result = (|| -> Result<()> {
             if let Some(Action::Start(c, s, replay)) = cmd {
                 if session.is_none() {
@@ -733,14 +752,17 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                 fatal = true;
                 anyhow::bail!("Game lost fullscreen focus. Capture stopped.");
             }
-            // Include the fragment in flight when a save or stop key is pressed.
-            if matches!(cmd, Some(Action::Clip))
-                || (s.state.recording
-                    && !s.state.paused
-                    && matches!(cmd, Some(Action::Record | Action::Pause | Action::Quit)))
-            {
-                // The first message can be the MP4 header. Wait for a complete GOP.
-                let requested = Instant::now();
+            let clip = matches!(cmd, Some(Action::Clip));
+            if clip {
+                if !s.state.replay || s.last_clip.is_some_and(|time| requested <= time) {
+                    return Ok(());
+                }
+                ensure!(jobs.len() < 3, "Please wait for previous saves");
+            }
+            let stopping = s.state.recording
+                && !s.state.paused
+                && matches!(cmd, Some(Action::Record | Action::Pause | Action::Quit));
+            if (clip || stopping) && (s.init.is_none() || s.last_fragment < requested) {
                 let mut deadline = requested + s.fragment_wait;
                 if s.init.is_none() {
                     deadline += std::time::Duration::from_secs(1);
@@ -766,7 +788,7 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
             match cmd {
                 Some(Action::Replay(on)) => {
                     s.state.replay = on;
-                    s.ring.reset(s.seconds);
+                    s.ring = Ring::new(s.seconds);
                     s.state.buffered = 0;
                 }
                 Some(Action::Duration(seconds)) => {
@@ -786,9 +808,9 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                     }
                 }
                 Some(Action::Clip) => {
-                    ensure!(jobs.len() < 3, "Please wait for previous saves");
                     let pieces = s.ring.snapshot(s.seconds);
                     ensure!(!pieces.is_empty(), "Replay is warming up");
+                    s.last_clip = Some(s.last_fragment);
                     let header = s.init.clone().unwrap();
                     let tracks = s.tracks();
                     let tx = tx.clone();
@@ -824,9 +846,11 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                 }
                 None => match s.rx.recv_timeout(std::time::Duration::from_millis(50)) {
                     Ok(data) => {
+                        let before = s.state.clone();
                         fatal = true;
                         s.chunk(data?)?;
                         fatal = false;
+                        skip_status = s.state == before;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if (s.game || s.retry.is_some() || s.duplication.is_some())
@@ -838,7 +862,7 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
                             )
                             .into());
                         }
-                        timed_out = true;
+                        skip_status = true;
                         return Ok(());
                     }
                     Err(_) => {
@@ -850,7 +874,7 @@ pub fn worker(rx: mpsc::Receiver<Action>, tx: Notify) {
             }
             Ok(())
         })();
-        if timed_out {
+        if skip_status {
             continue;
         }
         if fatal
@@ -991,7 +1015,6 @@ mod tests {
             fps: 59,
             mbps: 17,
             seconds: 47,
-            disk_cache: true,
             height: 1018,
             quality: crate::encoding::Quality {
                 rate: crate::encoding::RateControl::Cqp,
@@ -1007,9 +1030,10 @@ mod tests {
         config.save()?;
         let loaded = Config::load();
         fs::remove_file(path)?;
-        assert!(loaded.disk_cache);
-        assert!(!serde_json::from_str::<Config>(r#"{"seconds":47}"#)?.disk_cache);
         assert_eq!(loaded.quality, config.quality);
+        let legacy: Config = serde_json::from_str(r#"{"disk_cache":true,"seconds":47}"#)?;
+        assert_eq!(legacy.seconds, 47);
+        assert!(!serde_json::to_string(&legacy)?.contains("disk_cache"));
         assert_eq!(
             (loaded.fps, loaded.mbps, loaded.seconds, loaded.height),
             (59, 17, 47, 1018)
@@ -1074,8 +1098,7 @@ mod tests {
         check_replay(Config {
             encoder: 1,
             fps: 60,
-            mbps: 50,
-            disk_cache: true,
+            mbps: 30,
             quality: crate::encoding::Quality {
                 rate: crate::encoding::RateControl::Cbr,
                 ..Default::default()
@@ -1106,7 +1129,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let mut ring = Ring::new(30, c.disk_cache);
+        let mut ring = Ring::new(30);
         let mut init = None;
         let mut all = vec![];
         buffer::read_stream(output.stdout.as_slice(), Vec::new, |v| {
@@ -1132,7 +1155,7 @@ mod tests {
                 "pause",
                 all.into_iter()
                     .enumerate()
-                    .filter_map(|(i, v)| (!(2..6).contains(&i)).then_some(buffer::Piece::Memory(v)))
+                    .filter_map(|(i, v)| (!(2..6).contains(&i)).then_some(v))
                     .collect(),
                 34. - 4. * interval,
             ),
@@ -1213,8 +1236,87 @@ fn game_capture_high_quality_moving_fixture() -> Result<()> {
 }
 
 #[cfg(test)]
-fn moving_capture(game_source: bool, mbps: u32, quality: crate::encoding::Quality) -> Result<()> {
-    let title = format!("Still fixture {}-{game_source}-{mbps}", std::process::id());
+#[test]
+#[ignore = "requires interactive Windows, FFplay and NVIDIA NVENC"]
+fn burst_saves_share_a_boundary_and_release_capture() -> Result<()> {
+    use std::time::Duration;
+    // Never run recovery or save clips in the user's Videos folder.
+    let dir = folder();
+    fs::create_dir(&dir)?;
+    with_moving_fixture(false, |source| {
+        let (commands, rx) = Commands::channel();
+        let (tx, events) = async_channel::unbounded();
+        let worker = thread::spawn(move || worker(rx, tx));
+        let config = Config {
+            system: false,
+            encoder: 1,
+            fps: 30,
+            quality: crate::encoding::Quality {
+                keyframe_ms: 1000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let run = (|| -> Result<()> {
+            commands.send(Action::Start(config, source, true)).unwrap();
+            let start = Instant::now();
+            let mut burst = None;
+            let mut saves = 0;
+            let mut idle = false;
+            while start.elapsed() < Duration::from_secs(9) {
+                match events.try_recv() {
+                    Ok(Event::Error(message)) => anyhow::bail!(message),
+                    Ok(Event::Status(s)) if s.buffered >= 2 && burst.is_none() => {
+                        burst = Some(Instant::now());
+                        for _ in 0..4 {
+                            commands.send(Action::Clip).unwrap();
+                        }
+                        commands.send(Action::Replay(false)).unwrap();
+                    }
+                    Ok(Event::Status(s)) if !s.active && burst.is_some() => idle = true,
+                    Ok(Event::Note(n)) if n.starts_with("Saved") => saves += 1,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    _ => {}
+                }
+                if idle && saves > 0 {
+                    ensure!(saves == 1 && burst.unwrap().elapsed() < Duration::from_secs(3));
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("Capture did not save and return to idle")
+        })();
+        let _ = commands.send(Action::Quit);
+        worker.join().unwrap();
+        run
+    })?;
+    let files = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    ensure!(files.len() == 1);
+    let path = files[0].path();
+    ensure!(path.extension().is_some_and(|ext| ext == "mp4"));
+    let decoded = ff()
+        .args(["-xerror", "-i"])
+        .arg(&path)
+        .args(["-f", "null", "-"])
+        .output()?;
+    ensure!(
+        decoded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&decoded.stderr)
+    );
+    fs::remove_file(path)?;
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn with_moving_fixture(game_source: bool, run: impl FnOnce(Source) -> Result<()>) -> Result<()> {
+    let title = format!(
+        "Still fixture {}-{:?}",
+        std::process::id(),
+        thread::current().id()
+    );
     let mut player = Command::new("ffplay.exe");
     if game_source {
         player.arg("-fs");
@@ -1248,6 +1350,16 @@ fn moving_capture(game_source: bool, mbps: u32, quality: crate::encoding::Qualit
                 sources.into_iter().find(|s| s.label == title)
             })
             .context("Missing FFplay window")?;
+        run(s)
+    })();
+    let _ = player.kill();
+    let _ = player.wait();
+    result
+}
+
+#[cfg(test)]
+fn moving_capture(game_source: bool, mbps: u32, quality: crate::encoding::Quality) -> Result<()> {
+    with_moving_fixture(game_source, |s| {
         let config = Config {
             fps: if game_source { 60 } else { 30 },
             mbps,
@@ -1313,8 +1425,5 @@ fn moving_capture(game_source: bool, mbps: u32, quality: crate::encoding::Qualit
             "{log}"
         );
         Ok(())
-    })();
-    let _ = player.kill();
-    let _ = player.wait();
-    result
+    })
 }

@@ -149,7 +149,7 @@ pub fn run() {
                 list: Vec::new(),
                 source_page: 0,
                 state: State::default(),
-                tx: mpsc::channel().0,
+                tx: engine::Commands::channel().0,
                 events: async_channel::unbounded().0,
                 note: String::new(),
                 error: false,
