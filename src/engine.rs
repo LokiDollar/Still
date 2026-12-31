@@ -314,6 +314,7 @@ impl Drop for Process {
     }
 }
 struct Recording {
+    from: Option<Instant>,
     file: File,
     path: PathBuf,
     clock: buffer::Timeline,
@@ -392,6 +393,16 @@ impl std::fmt::Display for CaptureFailure {
 }
 impl std::error::Error for CaptureFailure {}
 
+// FFmpeg emits a complete fragment only at the next keyframe. A stalled
+// source can later fill an entire gap with CFR duplicates, so time the wait
+// for media, not the MP4 header or the number of frames in a saved file.
+fn media_timeout(c: &Config, started: bool) -> std::time::Duration {
+    let frame_ms = 1000u64.div_ceil(u64::from(c.fps));
+    let gop = u64::from(c.quality.keyframe_ms).max(frame_ms);
+    let allowance = if started { 600 } else { 900 };
+    std::time::Duration::from_millis(gop + allowance + 2 * frame_ms)
+}
+
 fn capture_error(log: &str) -> anyhow::Error {
     // A second capture API cannot fix an unavailable encoder or audio device.
     let line = log
@@ -432,6 +443,8 @@ struct Session {
     retry: Option<(Config, Source)>,
     first_failure: Option<String>,
     last_fragment: Instant,
+    replay_from: Option<Instant>,
+    has_media: bool,
     last_clip: Option<Instant>,
     fragment_wait: std::time::Duration,
     game: bool,
@@ -513,6 +526,8 @@ impl Session {
             retry: can_retry.then_some((c, s)),
             first_failure: None,
             last_fragment: Instant::now(),
+            replay_from: None,
+            has_media: false,
             last_clip: None,
             fragment_wait,
             game,
@@ -527,7 +542,7 @@ impl Session {
             },
         };
         if !replay {
-            ses.begin()?;
+            ses.begin(None)?;
         }
         Ok(ses)
     }
@@ -538,12 +553,13 @@ impl Session {
             .map(audio::Audio::tracks)
             .unwrap_or_default()
     }
-    fn begin(&mut self) -> Result<()> {
+    fn begin(&mut self, from: Option<Instant>) -> Result<()> {
         let (mut file, path) = new_file("Recording")?;
         if let Some(init) = &self.init {
             file.write_all(init)?;
         }
         self.rec = Some(Recording {
+            from,
             file,
             path,
             clock: Default::default(),
@@ -555,7 +571,10 @@ impl Session {
         self.state.recording = false;
         self.state.paused = false;
         self.state.elapsed = 0;
-        let Some(Recording { file, path, clock }) = self.rec.take() else {
+        let Some(Recording {
+            file, path, clock, ..
+        }) = self.rec.take()
+        else {
             return Ok(None);
         };
         drop(file);
@@ -590,11 +609,15 @@ impl Session {
             self.init = Some(v);
             return Ok(());
         }
+        // The previous completed fragment marks the start of this one.
+        // A command can arrive mid-fragment or behind already queued media.
+        let boundary = self.last_fragment;
         self.last_fragment = received;
-        self.retry = None;
+        self.has_media = true;
         self.first_failure = None;
         if let Some(rec) = &mut self.rec
             && !self.state.paused
+            && rec.from.is_none_or(|start| boundary >= start)
         {
             ensure!(
                 fs2::available_space(rec.path.parent().unwrap())? > 128 * 1024 * 1024,
@@ -603,7 +626,7 @@ impl Session {
             rec.clock.write(&mut rec.file, &v)?;
             self.state.elapsed = rec.clock.seconds() as u64;
         }
-        let spare = if self.state.replay {
+        let spare = if self.state.replay && self.replay_from.is_none_or(|start| boundary >= start) {
             let evicted = self.ring.push(v);
             self.state.buffered = self.ring.duration().round() as u32;
             evicted
@@ -735,6 +758,7 @@ pub fn worker(rx: mpsc::Receiver<(Instant, Action)>, tx: Notify) {
         }
         let quit = matches!(cmd, Some(Action::Quit));
         let mut fatal = false;
+        let mut stalled = false;
         let mut skip_status = false;
         let mut result = (|| -> Result<()> {
             if let Some(Action::Start(c, s, replay)) = cmd {
@@ -786,7 +810,8 @@ pub fn worker(rx: mpsc::Receiver<(Instant, Action)>, tx: Notify) {
                 fatal = false;
             }
             match cmd {
-                Some(Action::Replay(on)) => {
+                Some(Action::Replay(on)) if on != s.state.replay => {
+                    s.replay_from = (on && s.init.is_some()).then_some(requested);
                     s.state.replay = on;
                     s.ring = Ring::new(s.seconds);
                     s.state.buffered = 0;
@@ -829,13 +854,16 @@ pub fn worker(rx: mpsc::Receiver<(Instant, Action)>, tx: Notify) {
                     }));
                 }
                 Some(Action::Pause) => {
-                    if s.state.recording {
+                    if let Some(rec) = &mut s.rec {
                         s.state.paused = !s.state.paused;
+                        if !s.state.paused {
+                            rec.from = Some(requested);
+                        }
                     }
                 }
                 Some(Action::Record) if !s.state.recording => {
                     ensure!(jobs.len() < 3, "Please wait for previous saves");
-                    s.begin()?;
+                    s.begin(s.init.is_some().then_some(requested))?;
                 }
                 Some(Action::Record | Action::Discard | Action::Quit) => {
                     if let Some(path) = s.finish(matches!(cmd, Some(Action::Discard)))? {
@@ -853,13 +881,20 @@ pub fn worker(rx: mpsc::Receiver<(Instant, Action)>, tx: Notify) {
                         skip_status = s.state == before;
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if (s.game || s.retry.is_some() || s.duplication.is_some())
-                            && s.last_fragment.elapsed() > std::time::Duration::from_secs(6)
+                        let gap = s.last_fragment.elapsed();
+                        stalled = s.retry.as_ref().is_some_and(|(config, source)| {
+                            gap > media_timeout(config, s.has_media)
+                                && (!s.game || game::can_duplicate(source))
+                        });
+                        if stalled
+                            || ((s.game || s.retry.is_some() || s.duplication.is_some())
+                                && gap > std::time::Duration::from_secs(6))
                         {
                             fatal = true;
-                            return Err(CaptureFailure(
-                                "No video frames arrived within 6 seconds.".into(),
-                            )
+                            return Err(CaptureFailure(format!(
+                                "No video fragment arrived for {:.1} seconds.",
+                                gap.as_secs_f32()
+                            ))
                             .into());
                         }
                         skip_status = true;
@@ -881,16 +916,25 @@ pub fn worker(rx: mpsc::Receiver<(Instant, Action)>, tx: Notify) {
             && !quit
             && let Err(first) = &result
             && first.is::<CaptureFailure>()
-            && let Some((c, source)) = session.as_mut().and_then(|s| s.retry.take())
+            && let Some((c, source)) = session
+                .as_mut()
+                .filter(|s| !s.has_media || stalled)
+                .and_then(|s| s.retry.take())
         {
             let mut previous = session.take().unwrap();
             let state = previous.state.clone();
-            let _ = previous.finish(true);
+            // The new encoder has its own MP4 header. Keep any completed
+            // recording as a separate playable file before starting it.
+            if let Ok(Some(path)) = previous.finish(!previous.has_media) {
+                let tracks = previous.tracks();
+                let tx = tx.clone();
+                jobs.push(thread::spawn(move || notify(&tx, finalize(&path, &tracks))));
+            }
             drop(previous);
             let retry = Session::start(c, source, state.replay, game::Backend::Display, &tx)
                 .and_then(|mut next| {
                     if state.recording && state.replay {
-                        next.begin()?;
+                        next.begin(None)?;
                     }
                     next.state.paused = state.paused;
                     Ok(next)
@@ -898,6 +942,7 @@ pub fn worker(rx: mpsc::Receiver<(Instant, Action)>, tx: Notify) {
             match retry {
                 Ok(mut next) => {
                     next.first_failure = Some(first.to_string());
+                    let _ = tx.try_send(Event::Status(next.state.clone()));
                     session = Some(next);
                     let _ = tx.try_send(Event::Note(
                         "Using desktop duplication on the selected display.".into(),
@@ -960,6 +1005,24 @@ mod display_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn watchdog_allows_the_gop_but_catches_five_second_stalls() {
+        let mut c = Config::default();
+        for ms in [500, 1000, 2000] {
+            c.quality.keyframe_ms = ms;
+            for fps in [1, 30, 60, 120] {
+                c.fps = fps;
+                let first = media_timeout(&c, false);
+                let ongoing = media_timeout(&c, true);
+                assert!(ongoing.as_millis() > u128::from(ms.max(1000 / fps)));
+                assert!(ongoing < first && first.as_secs_f32() < 5.0);
+                if fps == 60 && ms == 500 {
+                    assert!(first.as_millis() < 1500);
+                }
+            }
+        }
+    }
+
     #[test]
     fn cuts_skip_headers_and_backlog_and_stop_at_first_new_fragment() {
         let now = Instant::now();
@@ -1398,6 +1461,31 @@ fn moving_capture(game_source: bool, mbps: u32, quality: crate::encoding::Qualit
             &mut replay,
             session.ring.snapshot(if game_source { 6 } else { 2 }),
         )?;
+        if !game_source {
+            // Reuse a real encoded fragment with controlled arrival times.
+            // Recording and replay may join the live stream independently.
+            let piece = session.ring.snapshot(1).pop().unwrap();
+            let session_time = session.last_fragment;
+            let at = |ms| session_time + std::time::Duration::from_millis(ms);
+            let path =
+                std::env::temp_dir().join(format!("still-boundary-{}.partial", std::process::id()));
+            session.rec = Some(Recording {
+                from: Some(at(250)),
+                file: File::create_new(&path)?,
+                path,
+                clock: Default::default(),
+            });
+            session.ring = Ring::new(2);
+            session.replay_from = Some(at(750));
+            session.chunk((at(500), piece.clone()))?;
+            ensure!(session.rec.as_ref().unwrap().clock.seconds() == 0.);
+            session.chunk((at(1000), piece.clone()))?;
+            ensure!(session.rec.as_ref().unwrap().clock.seconds() > 0.);
+            ensure!(session.ring.duration() == 0.);
+            session.chunk((at(1500), piece))?;
+            ensure!(session.ring.duration() > 0.);
+            session.finish(true)?;
+        }
         drop(session);
         let mut decoder = ff()
             .args([

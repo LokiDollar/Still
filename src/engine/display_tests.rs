@@ -89,6 +89,9 @@ fn replay_on_connected_displays() -> Result<()> {
                 for src in [&game, &display] {
                     eprintln!("{} / {} / {backend:?}", display.label, src.label);
                     check_replay(src, backend, handle)?;
+                    if backend == game::Backend::Auto && game::is_game(src) {
+                        check_save_notification(window.hwnd)?;
+                    }
                 }
             }
             Ok(())
@@ -96,6 +99,24 @@ fn replay_on_connected_displays() -> Result<()> {
         let _ = player.kill();
         let _ = player.wait();
         result?;
+    }
+    Ok(())
+}
+
+fn check_save_notification(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<()> {
+    let tray = tray_icon::TrayIconBuilder::new()
+        .with_icon(crate::desktop::icon(false, true))
+        .build()?;
+    let focused = || unsafe { GetForegroundWindow() == hwnd && IsIconic(hwnd) == 0 };
+    ensure!(focused(), "Game lost focus before notification");
+    ensure!(
+        crate::desktop::notify(&tray, "Saved · 1.0 MB", false),
+        "Explorer rejected the tray notification"
+    );
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(7) {
+        ensure!(focused(), "Notification interrupted fullscreen playback");
+        thread::sleep(Duration::from_millis(5));
     }
     Ok(())
 }

@@ -55,7 +55,9 @@ Select **Capture source → Game** and choose the game by its window title. To c
 
 Game Capture starts with Windows Graphics Capture and follows the selected game window in windowed or fullscreen mode. Still checks the game’s size and display when you start recording or replay. It can sample the game more frequently than the output frame rate to smooth frame pacing. The encoder receives only the selected output rate, capped at the display refresh rate when known.
 
-If Windows Graphics Capture fails at startup, Still can use DXGI Desktop Duplication on the display that contains the fullscreen game. This fallback includes overlays. It stops if the game loses focus, leaves fullscreen or moves to another display. **Entire display** capture can also use this fallback on the selected monitor. Protected content and some exclusive fullscreen games can block capture. Try borderless mode. Still does not inject code into games.
+If Windows Graphics Capture fails at startup or stops delivering video, Still can switch to DXGI Desktop Duplication on the focused fullscreen game’s display. This fallback includes overlays. It stops if the game loses focus, leaves fullscreen or moves to another display. **Entire display** capture can also use this fallback on the selected monitor.
+
+Switching capture methods restarts the replay buffer. If you are recording, Still saves the completed footage and continues in a new file. Frames missed during the stall cannot be recovered. Protected content and some exclusive fullscreen games can block capture. Try borderless mode. Still does not inject code into games.
 
 ### Audio mixer
 

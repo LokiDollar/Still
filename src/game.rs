@@ -147,6 +147,10 @@ pub fn focused(s: &Source) -> bool {
     identity(s).is_ok_and(|(hwnd, _)| unsafe { GetForegroundWindow() == hwnd })
 }
 
+pub fn can_duplicate(s: &Source) -> bool {
+    focused(s) && target(s, Backend::Auto).is_ok_and(|t| t.fullscreen)
+}
+
 pub fn still_foreground(s: &Source, monitor: usize) -> bool {
     let _dpi = PhysicalPixels::enter();
     let Ok((hwnd, pid)) = identity(s) else {

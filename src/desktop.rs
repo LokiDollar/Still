@@ -54,6 +54,56 @@ pub fn icon(active: bool, replay: bool) -> Icon {
     }
     Icon::from_rgba(pixels.into_raw(), 32, 32).unwrap()
 }
+fn shell_text<const N: usize>(text: &str) -> [u16; N] {
+    let mut buf = [0; N];
+    let mut used = 0;
+    for ch in text.chars() {
+        if ch == '\0' || used + ch.len_utf16() >= N {
+            break;
+        }
+        used += ch.encode_utf16(&mut buf[used..]).len();
+    }
+    buf
+}
+
+// Let Explorer own the banner. Never open a fallback window when Windows
+// suppresses notifications (for example, during a fullscreen game).
+pub fn notify(tray: &TrayIcon, message: &str, error: bool) -> bool {
+    use windows_sys::Win32::UI::Shell::*;
+
+    // tray-icon 0.21 allocates the builder's PID-counter ID and then the
+    // native uID from the same counter. Still builds one icon on the UI thread.
+    let Some(id) = tray
+        .id()
+        .0
+        .rsplit_once('-')
+        .and_then(|(_, n)| n.parse::<u32>().ok())
+        .and_then(|n| n.checked_add(1))
+    else {
+        return false;
+    };
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: tray.window_handle(),
+        uID: id,
+        uFlags: NIF_INFO | NIF_REALTIME,
+        dwInfoFlags: NIIF_NOSOUND
+            | NIIF_RESPECT_QUIET_TIME
+            | if error { NIIF_ERROR } else { NIIF_INFO },
+        szInfoTitle: shell_text(if error { "Still error" } else { "Still" }),
+        szInfo: shell_text(message),
+        ..Default::default()
+    };
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
+}
+
+#[test]
+fn shell_text_reserves_terminator_and_preserves_surrogate_pairs() {
+    assert_eq!(shell_text::<4>("a🎮b"), [97, 0xd83c, 0xdfae, 0]);
+    assert_eq!(shell_text::<3>("a🎮"), [97, 0, 0]);
+    assert_eq!(shell_text::<3>("a\0b"), [97, 0, 0]);
+}
+
 pub fn setup(tx: Notify, bindings: &Bindings) -> anyhow::Result<Desktop> {
     let menu = Menu::new();
     let open = MenuItem::with_id("open", "Open Still", true, None);

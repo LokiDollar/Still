@@ -270,10 +270,7 @@ impl Still {
             self.update
                 .take_ready(self.state.active, self.pending, self.selecting_region)
         {
-            let tray = !cx
-                .windows()
-                .iter()
-                .any(|w| !w.root_entity_type_name().ends_with("Notice"));
+            let tray = cx.windows().is_empty();
             if self.tx.send(Action::Install(installer, tray)).is_err() {
                 self.update = update::Phase::Failed("Restart Still and try again.");
             }
@@ -636,13 +633,6 @@ fn setting_title(name: &'static str) -> &'static str {
         name
     }
 }
-fn short(s: &str, n: usize) -> String {
-    if s.chars().count() > n {
-        format!("{}…", s.chars().take(n - 1).collect::<String>())
-    } else {
-        s.into()
-    }
-}
 impl Render for Still {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
@@ -912,69 +902,8 @@ impl Render for Still {
             .when(overlay, |v| v.child(self.popup(cx)))
     }
 }
-struct Notice(String, bool);
-impl Render for Notice {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme();
-        div()
-            .size_full()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_4()
-            .border_1()
-            .border_color(t.border)
-            .bg(t.background)
-            .text_color(t.foreground)
-            .text_sm()
-            .child(
-                Icon::new(if self.1 { I::CircleAlert } else { I::Check }).text_color(if self.1 {
-                    t.danger
-                } else {
-                    t.success
-                }),
-            )
-            .child(short(&self.0, 66))
-    }
-}
-fn notify(message: String, error: bool, cx: &mut App) {
-    let Some(display) = cx.primary_display() else {
-        return;
-    };
-    let screen = display.bounds();
-    let bounds = Bounds::new(
-        point(screen.right() - px(334.), screen.bottom() - px(136.)),
-        size(px(312.), px(64.)),
-    );
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        kind: WindowKind::PopUp,
-        focus: false,
-        titlebar: None,
-        is_resizable: false,
-        is_minimizable: false,
-        ..Default::default()
-    };
-    if let Ok(handle) = cx.open_window(options, |_, cx| cx.new(|_| Notice(message, error))) {
-        cx.spawn(async move |cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(if error {
-                    4000
-                } else {
-                    2100
-                }))
-                .await;
-            let _ = handle.update(cx, |_, w, _| w.remove_window());
-        })
-        .detach();
-    }
-}
 fn show(view: &Entity<Still>, cx: &mut App) {
-    if let Some(w) = cx
-        .windows()
-        .into_iter()
-        .find(|w| !w.root_entity_type_name().ends_with("Notice"))
-    {
+    if let Some(w) = cx.windows().first() {
         let _ = w.update(cx, |_, window, _| window.activate_window());
         return;
     }
@@ -1100,8 +1029,9 @@ fn main() {
                             if let Event::Note(n) | Event::Error(n) = &e
                                 && view.read(cx).c.notifications
                                 && cx.active_window().is_none()
+                                && let Some(desktop) = &view.read(cx).desktop
                             {
-                                notify(n.clone(), matches!(e, Event::Error(_)), cx);
+                                desktop::notify(&desktop.tray, n, matches!(e, Event::Error(_)));
                             }
                             view.update(cx, |this, cx| this.event(e, cx))
                         }

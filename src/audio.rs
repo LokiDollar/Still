@@ -80,7 +80,12 @@ impl Plan {
                 process_audio::supported(),
                 "This version of Windows does not support per-app audio"
             );
-            Some(process_audio::sessions(false)?)
+            // Only separate tracks need the session list for the MP4 header.
+            // Discover apps for a single mix in parallel with video startup.
+            settings
+                .separate
+                .then(|| process_audio::sessions(false))
+                .transpose()?
         } else {
             None
         };
@@ -255,7 +260,7 @@ pub fn start(mut plan: Plan, input: ChildStdin, tx: Notify) -> Result<Audio> {
     let mut devices = Vec::new();
     let mut loopback_capture = None;
     for (loopback, enabled) in [
-        (true, plan.system && plan.initial.is_none()),
+        (true, plan.system && !plan.settings.enabled),
         (false, plan.mic),
     ] {
         if !enabled {
@@ -316,7 +321,8 @@ pub fn start(mut plan: Plan, input: ChildStdin, tx: Notify) -> Result<Audio> {
     // Each worker drops its sender when it exits.
     let (finished, done) = mpsc::channel();
     let apps = Sources::default();
-    let refresh = if let Some(initial) = plan.initial.take() {
+    let refresh = if plan.system && plan.settings.enabled {
+        let initial = plan.initial.take();
         let (shutdown, stop) = mpsc::channel();
         let sources = apps.clone();
         let sessions_done = finished.clone();
@@ -408,7 +414,7 @@ where
 }
 
 fn refresh_sessions(
-    mut sessions: Vec<App>,
+    initial: Option<Vec<App>>,
     sources: Sources,
     stop: mpsc::Receiver<()>,
     tx: Notify,
@@ -420,6 +426,13 @@ fn refresh_sessions(
     }
     let mut captures: BTreeMap<u32, Running> = BTreeMap::new();
     let mut warned = false;
+    let mut sessions = initial.unwrap_or_else(|| {
+        process_audio::sessions(false).unwrap_or_else(|error| {
+            eprintln!("Audio session discovery failed: {error:#}");
+            let _ = tx.try_send(Event::Note("App audio unavailable. Retrying...".into()));
+            Vec::new()
+        })
+    });
     loop {
         let wanted: BTreeMap<_, _> = sessions
             .iter()
