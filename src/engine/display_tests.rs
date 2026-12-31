@@ -90,7 +90,7 @@ fn replay_on_connected_displays() -> Result<()> {
                     eprintln!("{} / {} / {backend:?}", display.label, src.label);
                     check_replay(src, backend, handle)?;
                     if backend == game::Backend::Auto && game::is_game(src) {
-                        check_save_notification(window.hwnd)?;
+                        check_save_notification(window.hwnd, src)?;
                     }
                 }
             }
@@ -103,22 +103,77 @@ fn replay_on_connected_displays() -> Result<()> {
     Ok(())
 }
 
-fn check_save_notification(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<()> {
-    let tray = tray_icon::TrayIconBuilder::new()
-        .with_icon(crate::desktop::icon(false, true))
-        .build()?;
+fn check_save_notification(hwnd: windows_sys::Win32::Foundation::HWND, src: &Source) -> Result<()> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
     let focused = || unsafe { GetForegroundWindow() == hwnd && IsIconic(hwnd) == 0 };
     ensure!(focused(), "Game lost focus before notification");
-    ensure!(
-        crate::desktop::notify(&tray, "Saved · 1.0 MB", false),
-        "Explorer rejected the tray notification"
-    );
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(7) {
+    let banner = crate::clip_banner::show(src).context("Missing clip banner")?;
+    unsafe {
+        let mut rect = RECT::default();
+        ensure!(GetWindowRect(banner, &mut rect) != 0 && IsWindowVisible(banner) != 0);
+        ensure!(
+            MonitorFromWindow(banner, MONITOR_DEFAULTTONULL)
+                == MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL)
+        );
+        let point = POINT {
+            x: (rect.left + rect.right) / 2,
+            y: (rect.top + rect.bottom) / 2,
+        };
+        ensure!(
+            WindowFromPoint(point) == hwnd,
+            "Banner intercepted game input"
+        );
+        let styles = GetWindowLongW(banner, GWL_EXSTYLE) as u32;
+        let required = WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        ensure!(styles & required == required);
+    }
+    let start = Instant::now();
+    let mut refreshed = false;
+    while start.elapsed() < Duration::from_secs(4) {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, banner, 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+                if IsWindow(banner) == 0 {
+                    break;
+                }
+            }
+        }
         ensure!(focused(), "Notification interrupted fullscreen playback");
+        if !refreshed && start.elapsed() >= Duration::from_millis(800) {
+            unsafe {
+                let mut above = GetWindow(hwnd, GW_HWNDPREV);
+                while !above.is_null() && above != banner {
+                    above = GetWindow(above, GW_HWNDPREV);
+                }
+                ensure!(above == banner, "Banner was behind the fullscreen game");
+                let mut rect = RECT::default();
+                GetClientRect(banner, &mut rect);
+                let dc = GetDC(banner);
+                let mut text_pixels = 0;
+                for y in 0..rect.bottom {
+                    for x in rect.right / 3..rect.right {
+                        if GetPixel(dc, x, y) == 0xffffff {
+                            text_pixels += 1;
+                        }
+                    }
+                }
+                ReleaseDC(banner, dc);
+                ensure!(text_pixels > 10, "Missing clip confirmation text");
+            }
+            ensure!(crate::clip_banner::show(src) == Some(banner));
+            refreshed = true;
+        }
+        if unsafe { IsWindow(banner) } == 0 {
+            ensure!(
+                refreshed && start.elapsed() >= Duration::from_millis(2750),
+                "Banner disappeared early"
+            );
+            return Ok(());
+        }
         thread::sleep(Duration::from_millis(5));
     }
-    Ok(())
+    anyhow::bail!("Banner did not dismiss")
 }
 
 fn check_replay(src: &Source, backend: game::Backend, handle: usize) -> Result<()> {

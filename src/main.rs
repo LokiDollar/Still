@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod audio;
 mod buffer;
+mod clip_banner;
 mod desktop;
 mod dxgi;
 mod encoding;
@@ -193,6 +194,21 @@ impl Still {
         }
         let _ = self.tx.send(a);
     }
+    fn notify_background(&self, event: &Event, cx: &App) {
+        if !self.c.notifications {
+            return;
+        }
+        let message = match event {
+            Event::ClipSaved(_) if clip_banner::show(&self.source).is_some() => return,
+            Event::ClipSaved(n) | Event::Note(n) | Event::Error(n) => n,
+            _ => return,
+        };
+        if cx.active_window().is_none()
+            && let Some(desktop) = &self.desktop
+        {
+            desktop::notify(&desktop.tray, message, matches!(event, Event::Error(_)));
+        }
+    }
     fn event(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
             Event::Update(phase) => self.update = phase,
@@ -235,7 +251,7 @@ impl Still {
                     self.note("Cannot open folder", true);
                 }
             }
-            Event::Note(n) => {
+            Event::Note(n) | Event::ClipSaved(n) => {
                 if self.error {
                     return;
                 }
@@ -1026,13 +1042,7 @@ fn main() {
                         Event::Exit => cx.quit(),
                         Event::Show => show(&view, cx),
                         _ => {
-                            if let Event::Note(n) | Event::Error(n) = &e
-                                && view.read(cx).c.notifications
-                                && cx.active_window().is_none()
-                                && let Some(desktop) = &view.read(cx).desktop
-                            {
-                                desktop::notify(&desktop.tray, n, matches!(e, Event::Error(_)));
-                            }
+                            view.read(cx).notify_background(&e, cx);
                             view.update(cx, |this, cx| this.event(e, cx))
                         }
                     });

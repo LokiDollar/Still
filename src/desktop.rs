@@ -66,8 +66,8 @@ fn shell_text<const N: usize>(text: &str) -> [u16; N] {
     buf
 }
 
-// Let Explorer own the banner. Never open a fallback window when Windows
-// suppresses notifications (for example, during a fullscreen game).
+// Explorer handles desktop notifications. Fullscreen clip confirmations
+// use the non-activating banner because Windows may suppress tray balloons.
 pub fn notify(tray: &TrayIcon, message: &str, error: bool) -> bool {
     use windows_sys::Win32::UI::Shell::*;
 

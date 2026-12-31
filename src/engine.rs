@@ -288,6 +288,7 @@ pub enum Event {
     Update(crate::update::Phase),
     Status(State),
     Note(String),
+    ClipSaved(String),
     Error(String),
     Exit,
     Show,
@@ -840,17 +841,18 @@ pub fn worker(rx: mpsc::Receiver<(Instant, Action)>, tx: Notify) {
                     let tracks = s.tracks();
                     let tx = tx.clone();
                     jobs.push(thread::spawn(move || {
-                        notify(
-                            &tx,
-                            (|| {
-                                let (mut file, path) = new_file("Clip")?;
-                                file.write_all(&header)?;
-                                let mut clock = buffer::Timeline::default();
-                                clock.write_snapshot(&mut file, pieces)?;
-                                drop(file);
-                                finalize(&path, &tracks)
-                            })(),
-                        )
+                        let saved = (|| {
+                            let (mut file, path) = new_file("Clip")?;
+                            file.write_all(&header)?;
+                            let mut clock = buffer::Timeline::default();
+                            clock.write_snapshot(&mut file, pieces)?;
+                            drop(file);
+                            finalize(&path, &tracks)
+                        })();
+                        let _ = tx.try_send(match saved {
+                            Ok(message) => Event::ClipSaved(message),
+                            Err(error) => Event::Error(error.to_string()),
+                        });
                     }));
                 }
                 Some(Action::Pause) => {
@@ -1337,7 +1339,7 @@ fn burst_saves_share_a_boundary_and_release_capture() -> Result<()> {
                         commands.send(Action::Replay(false)).unwrap();
                     }
                     Ok(Event::Status(s)) if !s.active && burst.is_some() => idle = true,
-                    Ok(Event::Note(n)) if n.starts_with("Saved") => saves += 1,
+                    Ok(Event::ClipSaved(_)) => saves += 1,
                     Err(async_channel::TryRecvError::Empty) => {
                         thread::sleep(Duration::from_millis(10))
                     }
